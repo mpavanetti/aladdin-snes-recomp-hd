@@ -1,0 +1,16 @@
+# yours, or made from your ROM: never commit
+/rom/
+/art/
+/dump/
+/dump7/
+/build/
+/play/
+*.sfc
+*.smc
+*.pak
+*.dat
+# fetched by setup.sh
+/engine/
+/decomp/
+/base/
+__pycache__/

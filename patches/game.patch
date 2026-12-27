@@ -1,0 +1,728 @@
+diff --git a/native/aladdin/src/pause/menu.c b/native/aladdin/src/pause/menu.c
+index 9973bfe..a5369d2 100644
+--- a/native/aladdin/src/pause/menu.c
++++ b/native/aladdin/src/pause/menu.c
+@@ -201,6 +201,9 @@ void menu_draw(void)
+     v.quit_asked = m.quit_asked;
+     v.full_offered = screen_mode_can_switch();
+     v.full_on = screen_mode_full();
++    v.hd_offered = nshvc_hd_any();
++    v.hd_on = settings_hd();
++    v.easy_jumps = settings_easy_jumps();
+     labels(&v);
+     if (m.asking >= 0) {
+         const char *what = m.col == MENU_COL_KEY ? "KEY" : "BUTTON";
+@@ -266,8 +269,8 @@ static int move(int i, int *col, uint16_t dir)
+         return i;
+     }
+     {
+-        /* RESUME DEFAULTS / SAVE MENU FULL SCREEN / QUIT: the neighbour in the direction, FULL SCREEN skipped where not offered */
+-        static const int col_of[MENU_ITEMS - MENU_ROWS] = { 0, 1, 0, 1, 0 }, row_of[MENU_ITEMS - MENU_ROWS] = { 0, 0, 1, 1, 2 };
++        /* RESUME DEFAULTS / SAVE MENU FULL SCREEN / PICTURE EASY JUMPS / QUIT: the neighbour in the direction, what is not offered skipped */
++        static const int col_of[MENU_ITEMS - MENU_ROWS] = { 0, 1, 0, 1, 0, 1, 0 }, row_of[MENU_ITEMS - MENU_ROWS] = { 0, 0, 1, 1, 2, 2, 3 };
+         int c = col_of[i - MENU_ROWS], r = row_of[i - MENU_ROWS], j, best = i;
+ 
+         if (dir & PAD_UP && r == 0) {   /* the list's last row, at the cell over the item */
+@@ -281,7 +284,7 @@ static int move(int i, int *col, uint16_t dir)
+         else if (dir & PAD_DOWN) r++;
+         else c = !c;
+         for (j = MENU_ROWS; j < MENU_ITEMS; j++) {
+-            if (j == MENU_FULL && !full)
++            if ((j == MENU_FULL && !full) || (j == MENU_HD && !nshvc_hd_any()))
+                 continue;
+             if (row_of[j - MENU_ROWS] == r && col_of[j - MENU_ROWS] == c)
+                 return j;
+@@ -367,6 +370,12 @@ static int activate(int item, uint16_t held)
+     case MENU_FULL:
+         screen_mode_set(!screen_mode_full());
+         break;
++    case MENU_HD:
++        settings_hd_set(!settings_hd());
++        break;
++    case MENU_JUMPS:
++        settings_easy_jumps_set(!settings_easy_jumps());
++        break;
+     case MENU_QUIT:
+         if (!m.quit_asked) {
+             m.quit_asked = 1;
+@@ -437,7 +446,7 @@ int menu_update(const nshvc_input *in)
+     if (in->pointer.inside && (in->pointer.buttons & 1) && !m.pointer_down && m.scale > 0) {
+         click = 1;
+         item = menu_art_item_at((in->pointer.x - m.ox) / m.scale, (in->pointer.y - m.oy) / m.scale, m.rows,
+-                                controls_keys_listed(), screen_mode_can_switch(), &click_col);
++                                controls_keys_listed(), screen_mode_can_switch(), nshvc_hd_any(), &click_col);
+     }
+     m.pointer_down = (in->pointer.buttons & 1) != 0;
+     if (!m.armed) {                     /* Enter, Start, Escape or Back that opened the menu is not a press in it */
+diff --git a/native/aladdin/src/pause/menu_art.c b/native/aladdin/src/pause/menu_art.c
+index 5b00b04..2c2df73 100644
+--- a/native/aladdin/src/pause/menu_art.c
++++ b/native/aladdin/src/pause/menu_art.c
+@@ -264,6 +264,8 @@ static void item_text(int item, const MenuView *v, char *out, size_t n)
+     case MENU_DEFAULTS: strncpy(out, "DEFAULTS", n); break;
+     case MENU_SAVE: strncpy(out, "SAVE MENU", n); break;
+     case MENU_FULL: strncpy(out, v->full_on ? "FULL SCREEN ON" : "FULL SCREEN OFF", n); break;
++    case MENU_HD: strncpy(out, v->hd_on ? "PICTURE HD" : "PICTURE ORIGINAL", n); break;
++    case MENU_JUMPS: strncpy(out, v->easy_jumps ? "EASY JUMPS ON" : "EASY JUMPS OFF", n); break;
+     default: strncpy(out, v->quit_asked ? "REALLY QUIT" : "QUIT", n); break;
+     }
+     out[n - 1] = 0;
+@@ -271,9 +273,9 @@ static void item_text(int item, const MenuView *v, char *out, size_t n)
+ 
+ static void item_place(int item, int *col, int *row)
+ {
+-    /* RESUME and DEFAULTS; SAVE MENU and FULL SCREEN; QUIT */
+-    *col = (item == MENU_DEFAULTS || item == MENU_FULL);
+-    *row = item >= MENU_QUIT ? 2 : item >= MENU_SAVE;
++    /* RESUME and DEFAULTS; SAVE MENU and FULL SCREEN; PICTURE and EASY JUMPS; QUIT */
++    *col = (item - MENU_RESUME) & 1;
++    *row = (item - MENU_RESUME) >> 1;
+ }
+ 
+ void menu_art_dynamic(uint32_t *px, int d, const MenuView *v)
+@@ -307,7 +309,7 @@ void menu_art_dynamic(uint32_t *px, int d, const MenuView *v)
+     for (i = MENU_RESUME; i < MENU_ITEMS; i++) {
+         int col, row;
+ 
+-        if (i == MENU_FULL && !v->full_offered)
++        if ((i == MENU_FULL && !v->full_offered) || (i == MENU_HD && !v->hd_offered))
+             continue;
+         item_place(i, &col, &row);
+         item_text(i, v, buf, sizeof buf);
+@@ -317,7 +319,7 @@ void menu_art_dynamic(uint32_t *px, int d, const MenuView *v)
+     }
+ }
+ 
+-int menu_art_item_at(float x, float y, int rows, int keys, int full_offered, int *col)
++int menu_art_item_at(float x, float y, int rows, int keys, int full_offered, int hd_offered, int *col)
+ {
+     int i;
+ 
+@@ -325,7 +327,7 @@ int menu_art_item_at(float x, float y, int rows, int keys, int full_offered, int
+     for (i = MENU_RESUME; i < MENU_ITEMS; i++) {
+         int c, r;
+ 
+-        if (i == MENU_FULL && !full_offered)
++        if ((i == MENU_FULL && !full_offered) || (i == MENU_HD && !hd_offered))
+             continue;
+         item_place(i, &c, &r);
+         if (x >= ITEM_HAND_X(c) && x < ITEM_HAND_X(c) + ITEM_W && y >= ITEM_Y(r) - 8 && y < ITEM_Y(r) - 8 + ITEM_H + 2)
+diff --git a/native/aladdin/src/pause/menu_art.h b/native/aladdin/src/pause/menu_art.h
+index 4f1fa5d..22d2e29 100644
+--- a/native/aladdin/src/pause/menu_art.h
++++ b/native/aladdin/src/pause/menu_art.h
+@@ -11,14 +11,14 @@
+ enum { MENU_PAL_GLOVE, MENU_PAL_CREAM, MENU_PAL_GOLD, MENU_PAL_PINK };   /* the text palettes (the options screen's set) */
+ 
+ #define MENU_W 352
+-#define MENU_H 282
++#define MENU_H 299
+ 
+ /* the items, in the order the menu moves among them: the controls list's rows (at most nine: the four directions, the
+    game's four actions, Start; top to bottom), then RESUME and DEFAULTS in a row, SAVE MENU and FULL SCREEN under them,
+-   QUIT under those */
++   PICTURE and EASY JUMPS, then QUIT under those */
+ enum {
+     MENU_ROWS = 9,
+-    MENU_RESUME = MENU_ROWS, MENU_DEFAULTS, MENU_SAVE, MENU_FULL, MENU_QUIT, MENU_ITEMS
++    MENU_RESUME = MENU_ROWS, MENU_DEFAULTS, MENU_SAVE, MENU_FULL, MENU_HD, MENU_JUMPS, MENU_QUIT, MENU_ITEMS
+ };
+ /* a row's cells: its key (only where the platform has a keyboard, controls_keys_listed) and its controller button */
+ enum { MENU_COL_KEY, MENU_COL_CTL };
+@@ -30,6 +30,8 @@ typedef struct {
+     int asking;                         /* the row whose cell `col` waits for its key or button; -1 none */
+     int quit_asked;                     /* QUIT chosen once: it reads REALLY QUIT */
+     int full_offered, full_on;          /* FULL SCREEN shown, and whether on */
++    int hd_offered, hd_on;              /* PICTURE shown (there is a pack), and whether it is the high-resolution art */
++    int easy_jumps;                     /* EASY JUMPS on */
+     int rows;                           /* the rows listed */
+     int keys;                           /* 1: each row shows its key and its controller button; 0: the button alone */
+     char hint[48];                      /* the choose and resume hint in the names of the device in use */
+@@ -50,7 +52,7 @@ void menu_art_static(uint32_t *px, int d);                  /* the frame, the ti
+ void menu_art_dynamic(uint32_t *px, int d, const MenuView *v);   /* the list, the hint, the items and the hand */
+ 
+ /* the item at game pixel (x, y) in the panel, -1 none; on a row, *col is the cell it is over (the nearer one, off both) */
+-int menu_art_item_at(float x, float y, int rows, int keys, int full_offered, int *col);
++int menu_art_item_at(float x, float y, int rows, int keys, int full_offered, int hd_offered, int *col);
+ 
+ /* the drawing kit other screens use (the save slots, the level select), in game pixels at d image pixels each, over a
+    MENU_W x MENU_H image */
+diff --git a/native/aladdin/src/player/jump_help.c b/native/aladdin/src/player/jump_help.c
+new file mode 100644
+index 0000000..ec8fdcd
+--- /dev/null
++++ b/native/aladdin/src/player/jump_help.c
+@@ -0,0 +1,70 @@
++/* jump_help.c: a moment's grace for the jump's press, at an edge and at a landing (jump_help.h). */
++#include <stdio.h>
++#include <stdlib.h>
++
++#include "player/jump_help.h"
++#include "system/runahead.h"
++#include "system/settings.h"
++#include "system/state.h"
++
++#define EDGE_FRAMES 6           /* a tenth of a second past the edge */
++#define EARLY_FRAMES 7          /* and before the landing */
++
++static struct { unsigned char edge, early; } help;
++RUNAHEAD_KEEP(help)
++
++static int wanted(void)
++{
++    static int forced = -2;     /* ALADDIN_EASY_JUMPS=0 or 1: the recorded plays are of the original's rules */
++
++    if (forced == -2) {
++        const char *v = getenv("ALADDIN_EASY_JUMPS");
++
++        forced = v && *v ? *v != '0' : -1;
++    }
++    return g.play_mode == 0 && (forced >= 0 ? forced : settings_easy_jumps());
++}
++
++/* with ALADDIN_DEV_TRACE, each time it helps */
++static void told(const char *what)
++{
++    if (getenv("ALADDIN_DEV_TRACE"))
++        fprintf(stderr, "jump help: %s at x=%u y=%u\n", what, (unsigned)(g.actors[0].x >> 8), (unsigned)(g.actors[0].y >> 8));
++}
++
++void jump_help_walked_off(void)
++{
++    told("walked off");
++    help.edge = wanted() ? EDGE_FRAMES : 0;
++    help.early = 0;
++}
++
++void jump_help_jumped(void) { help.edge = help.early = 0; }
++
++int jump_help_air(int pressed)
++{
++    int now = pressed && help.edge && wanted();
++
++    if (help.edge)
++        help.edge--;
++    if (help.early)
++        help.early--;
++    if (now) {
++        told("from the edge");
++        jump_help_jumped();
++        return 1;
++    }
++    if (pressed && wanted())
++        help.early = EARLY_FRAMES;
++    return 0;
++}
++
++int jump_help_landed(int held)
++{
++    int now = help.early && held && wanted();
++
++    jump_help_jumped();
++    if (now)
++        told("at the landing");
++    return now;
++}
+diff --git a/native/aladdin/src/player/jump_help.h b/native/aladdin/src/player/jump_help.h
+new file mode 100644
+index 0000000..fd39d2d
+--- /dev/null
++++ b/native/aladdin/src/player/jump_help.h
+@@ -0,0 +1,14 @@
++/*
++ * jump_help.h: the jump's help (jump_help.c), which the original has not: a jump pressed a moment after he walks off an
++ * edge still jumps, and one pressed a moment before he lands jumps as he lands. The player's choice (EASY JUMPS in the
++ * pause menu). Never in a demo or a scene played from a script.
++ */
++#ifndef ALADDIN_JUMP_HELP_H
++#define ALADDIN_JUMP_HELP_H
++
++void jump_help_walked_off(void);        /* he begins to fall from ground he stood on */
++void jump_help_jumped(void);            /* he jumps: nothing kept */
++int jump_help_air(int pressed);         /* a frame in the air: 1, this press jumps from the edge he left */
++int jump_help_landed(int held);         /* he lands: 1, the press he made just before jumps now */
++
++#endif
+diff --git a/native/aladdin/src/player/player_states.c b/native/aladdin/src/player/player_states.c
+index eb2d7d0..38f9e94 100644
+--- a/native/aladdin/src/player/player_states.c
++++ b/native/aladdin/src/player/player_states.c
+@@ -9,6 +9,7 @@
+  * PlayerKnockbackFromLedge (only the JMP at 81:DCFD names it, in code
+  * nothing reaches) and 81:DBCF PlayerKnockbackNoHealth (nothing names it).
+  */
++#include "player/jump_help.h"
+ #include "player/player_own.h"
+ #include "level/level.h"
+ #include "system/task.h"
+@@ -62,6 +63,7 @@ static bool speed_zero(const Actor *a)
+ static int jump(Actor *a, uint16_t top)
+ {
+     g.player_landed = 0;
++    jump_help_jumped();
+     g.player_top_speed = top;
+     PlayerFlipByPad(a);
+     ActorMotionPresetY(a, jump_preset((uint8_t)(speed_word(a->speed_x) >> 8)));
+@@ -91,6 +93,7 @@ int PlayerNoGroundFall(Actor *a)
+     a->probe_at = 0;
+     if (GroundLeft(a, &player_point) || GroundRight(a, &player_point))
+         return PLAYER_RETURNED;
++    jump_help_walked_off();
+     return PlayerGoTo(a, PLAYER_AT_FALL);
+ }
+ 
+@@ -495,6 +498,8 @@ static int air_frame(Actor *a)
+         g.player_air_frames++;
+     if (jump_pressed())
+         g.player_air_frames = 0;
++    if (jump_help_air(jump_pressed()))
++        return jump_at_speed(a);
+     if (g.player_air_throw) {
+         if (!--g.player_air_throw) {
+             a->own.player.pose_frames = 0x08;
+@@ -563,6 +568,8 @@ static int land(Actor *a)
+         return PlayerGoTo(a, PLAYER_AT_KNOCKBACK);
+     }
+     SoundQueueAdd(0x10);
++    if (jump_help_landed(jump_held()) && !((uint16_t)(g.player_ground_y + 0x0080) < y_pixels(a)))
++        return jump_at_speed(a);
+     if ((uint16_t)(g.player_ground_y + 0x0080) < y_pixels(a)) {
+         PlayerMoveStart(a, 0x0F);
+         a->own.player.land_frames = 0x12;
+diff --git a/native/aladdin/src/system/main.c b/native/aladdin/src/system/main.c
+index 8cc41ab..b273493 100644
+--- a/native/aladdin/src/system/main.c
++++ b/native/aladdin/src/system/main.c
+@@ -174,6 +174,21 @@ static void record_input(const nshvc_input *input)
+         last_buttons[i] = input->controller[i].buttons;
+ }
+ 
++/* F2, or a controller's right stick pressed in: the high-resolution art or the original pixels, any time */
++static void hd_key(const nshvc_input *input)
++{
++    static int shown = -1, stick;
++    int now = 0;
++
++    if (shown < 0)
++        nshvc_hd_show(shown = settings_hd());
++    for (unsigned i = 0; i < 8; i++)
++        now |= input->controller[i].on && (input->controller[i].buttons & NSHVC_CTL_RS);
++    if (nshvc_hd_any() && (NSHVC_KEY_PRESSED(input, 0x71) || (now && !stick)))
++        settings_hd_set(!settings_hd());
++    stick = now;
++}
++
+ static void update(const nshvc_input *input)
+ {
+     nshvc_input bot, select;
+@@ -183,6 +198,7 @@ static void update(const nshvc_input *input)
+     DevSnapshotSave(nshvc_updates());
+     if (DevLevelInput(nshvc_updates(), &select))  /* ALADDIN_DEV_LEVEL: the level select's keys stand for the person's */
+         input = &select;
++    hd_key(input);
+     controls_sample(input);    /* the controllers as devices: each one's rest, the one pressed last (controls.h) */
+     between_update_begin();
+     if (DevSnapshotLoad(nshvc_updates())) {     /* a snapshot's load: no step in this update */
+diff --git a/native/aladdin/src/system/settings.c b/native/aladdin/src/system/settings.c
+index f671743..14ddd56 100644
+--- a/native/aladdin/src/system/settings.c
++++ b/native/aladdin/src/system/settings.c
+@@ -1,6 +1,6 @@
+ /*
+  * settings.c: the "options" save (settings.h). Bytes: size, version, full screen, then the twelve keys, then the twelve
+- * controller buttons as 16-bit little endian. A file of another size or with bindings that are not valid (controls_valid)
++ * controller buttons as 16-bit little endian, then (version 2) the high-resolution art and the jump's help. A file of another size or with bindings that are not valid (controls_valid)
+  * is left out whole and the defaults stand.
+  */
+ #include <string.h>
+@@ -9,11 +9,13 @@
+ #include "nshvc/nshvc.h"
+ #include "system/settings.h"
+ 
+-#define SIZE (3 + CONTROLS_BUTTONS + 2 * CONTROLS_BUTTONS)
+-#define VERSION 1
++#define SIZE_1 (3 + CONTROLS_BUTTONS + 2 * CONTROLS_BUTTONS)
++#define SIZE (SIZE_1 + 2)
++#define VERSION 2
+ 
+ static const char NAME[] = "options";
+ static int full_screen = 1;             /* full screen until the player chooses a window (Jeff, 2026-11-22) */
++static int hd = 1, easy_jumps = 1;
+ static int loaded;
+ 
+ void settings_save(void)
+@@ -31,6 +33,8 @@ void settings_save(void)
+         f[3 + CONTROLS_BUTTONS + 2 * b] = (uint8_t)c;
+         f[4 + CONTROLS_BUTTONS + 2 * b] = (uint8_t)(c >> 8);
+     }
++    f[SIZE_1] = (uint8_t)hd;
++    f[SIZE_1 + 1] = (uint8_t)easy_jumps;
+     nshvc_save_write(NAME, f, sizeof f);
+ }
+ 
+@@ -38,11 +42,16 @@ void settings_load(void)
+ {
+     uint8_t f[SIZE], keys[CONTROLS_BUTTONS];
+     uint16_t ctl[CONTROLS_BUTTONS];
+-    int b;
++    int b, n;
+ 
+     loaded = 1;
+-    if (nshvc_save_read(NAME, f, sizeof f) != (int)sizeof f || f[0] != SIZE || f[1] != VERSION)
++    n = nshvc_save_read(NAME, f, sizeof f);
++    if (n != f[0] || !((n == SIZE && f[1] == VERSION) || (n == SIZE_1 && f[1] == 1)))
+         return;
++    if (n == SIZE) {
++        hd = f[SIZE_1] != 0;
++        easy_jumps = f[SIZE_1 + 1] != 0;
++    }
+     full_screen = f[2] != 0;
+     memcpy(keys, f + 3, sizeof keys);
+     for (b = 0; b < CONTROLS_BUTTONS; b++)
+@@ -51,6 +60,41 @@ void settings_load(void)
+         controls_set(keys, ctl);
+ }
+ 
++int settings_hd(void)
++{
++    if (!loaded)
++        settings_load();
++    return hd;
++}
++
++void settings_hd_set(int on)
++{
++    if (!loaded)
++        settings_load();
++    nshvc_hd_show(on);
++    if (hd == (on != 0))
++        return;
++    hd = on != 0;
++    settings_save();
++}
++
++int settings_easy_jumps(void)
++{
++    if (!loaded)
++        settings_load();
++    return easy_jumps;
++}
++
++void settings_easy_jumps_set(int on)
++{
++    if (!loaded)
++        settings_load();
++    if (easy_jumps == (on != 0))
++        return;
++    easy_jumps = on != 0;
++    settings_save();
++}
++
+ int settings_full_screen(void)
+ {
+     if (!loaded)
+diff --git a/native/aladdin/src/system/settings.h b/native/aladdin/src/system/settings.h
+index f203865..01ceeaa 100644
+--- a/native/aladdin/src/system/settings.h
++++ b/native/aladdin/src/system/settings.h
+@@ -9,6 +9,10 @@
+ void settings_load(void);               /* in init: the saved bindings put on the controls, the saved window choice read */
+ int settings_full_screen(void);         /* 1 full screen (until the player chooses a window), 0 a window */
+ void settings_full_screen_set(int on);  /* and saved */
++int settings_hd(void);                  /* 1 the high-resolution art (where there is a pack), 0 the original pixels */
++void settings_hd_set(int on);           /* shown at once, and saved */
++int settings_easy_jumps(void);          /* 1 the jump's help (player/jump_help.h), 0 the original's rules */
++void settings_easy_jumps_set(int on);   /* and saved */
+ void settings_save(void);               /* the choice and the controls as they are now */
+ 
+ #endif
+diff --git a/native/aladdin/src/video/actor_pictures.c b/native/aladdin/src/video/actor_pictures.c
+index b953a9b..46b445e 100644
+--- a/native/aladdin/src/video/actor_pictures.c
++++ b/native/aladdin/src/video/actor_pictures.c
+@@ -7,6 +7,7 @@
+ #include "actor/actor.h"
+ #include "data/video_tables.h"
+ #include "system/state.h"
++#include "video/hd_poses.h"
+ #include "video/loaded_graphics.h"
+ #include "video/video.h"
+ 
+@@ -55,6 +56,7 @@ void ActorPictureQueue(Actor *a)
+     unsigned n;
+     int tile = 0;
+ 
++    HdPosesSends(a->kind, 1);
+     if (a->picture == a->redraw)
+         return;
+     a->redraw = a->picture;
+@@ -82,6 +84,7 @@ void ActorPictureSendFromKind(Actor *a)
+     unsigned n;
+     int tile = 0;
+ 
++    HdPosesSends(a->kind, 2);
+     if (!(a->flags & 0x40) || a->picture == a->redraw)
+         return;
+     a->redraw = a->picture;
+diff --git a/native/aladdin/src/video/hd_poses.c b/native/aladdin/src/video/hd_poses.c
+new file mode 100644
+index 0000000..b9bbce5
+--- /dev/null
++++ b/native/aladdin/src/video/hd_poses.c
+@@ -0,0 +1,208 @@
++/*
++ * hd_poses.c: a developer's sweep of every pose the actors on hand have, for
++ * the high-resolution art (engine hd.c, tools/bake.py). Not in the original.
++ *
++ * ALADDIN_DEV_HDPOSES=1 with NSHVC_HD_DUMP=DIR: when an actor of a kind (with
++ * its picture lists, look and colours) is first seen, each picture of its
++ * list is built as OamDrawActors would and its tiles taken from the
++ * cartridge as ActorPictureQueue would, and the figure is dumped. Nothing of
++ * the game's is changed.
++ *
++ * An actor whose tiles are not its pictures' own shares its list with others,
++ * and most of it is not its: of those only the pictures some play has shown
++ * (the lines "set kind picture" of ALADDIN_DEV_HDPOSES's file, if it names
++ * one). ALADDIN_DEV_HDPOSES_SEEN=FILE writes them.
++ */
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "actor/actor.h"
++#include "data/video_tables.h"
++#include "system/state.h"
++#include "video/hd_poses.h"
++#include "video/loaded_graphics.h"
++#include "video/slot_gfx.h"
++#include "video/video.h"
++#include "video/video_internal.h"
++
++#define TILES 1024u
++#define PARTS 16u
++
++static uint8_t sends[256];      /* by kind: 1, its pictures' tiles come from ActorPictureQueue; 2, from its kind's graphics */
++
++void HdPosesSends(uint8_t kind, uint8_t how) { sends[kind] = how; }
++
++static uint8_t texels[TILES][64];
++static const uint8_t *over[TILES];
++
++static void planar(const uint8_t *from, uint8_t *to)
++{
++    for (int y = 0; y < 8; y++)
++        for (int x = 0; x < 8; x++)
++            to[y * 8 + x] = (uint8_t)((from[y * 2] >> (7 - x) & 1) | (from[y * 2 + 1] >> (7 - x) & 1) << 1 |
++                                      (from[16 + y * 2] >> (7 - x) & 1) << 2 | (from[17 + y * 2] >> (7 - x) & 1) << 3);
++}
++
++/* the picture's own tiles, by number in the look's tile set; 0 when it has none */
++static int own_tiles(const Actor *a, uint8_t picture)
++{
++    PicturePart parts[PARTS];
++    unsigned n = picture_parts(a->own_pictures, picture, parts, PARTS), slot = look_slot(a->look);
++    int tile = slot ? (int)(SLOT_TILES * ((slot - 5) % SLOT_SET_SLOTS)) : 256 + (int)(a->look & 0x01FF), got = 0;
++
++    for (unsigned i = 0; i < n; i++) {
++        const uint8_t *from = sends[a->kind] == 2 ? video_kind_graphics(a->kind, parts[i].address, parts[i].bytes)
++                            : parts[i].source.from == FROM_CART ? upload_cart_bytes(parts[i].source)
++                            : parts[i].source.from == FROM_UNPACKED ? video_graphics_at(parts[i].source.at, parts[i].bytes) : NULL;
++
++        tile += parts[i].tiles_on;
++        if (!from || parts[i].bytes % 32u)
++            continue;
++        for (int k = 0; k < parts[i].bytes / 32; k++) {
++            int t = tile + k;
++
++            if (t < 0 || t >= (int)TILES)
++                continue;
++            planar(from + 32 * k, texels[t]);
++            over[t] = texels[t];
++            got++;
++        }
++    }
++    return got;
++}
++
++static void pose(const Actor *a)
++{
++    const SpritePiece *p;
++    unsigned n = actor_pieces(a, &p), slot = look_slot(a->look);
++    uint16_t base = (uint16_t)(a->look & 0x01FF), palette = (uint16_t)(a->look >> 9 & 7);
++    nshvc_sprite list[64];
++
++    if (!n || n > 64)
++        return;
++    for (unsigned i = 0; i < n; i++, p++) {
++        unsigned tile = (unsigned)p->tile + base;
++        unsigned carried = p->palette + (tile >> 9);
++        unsigned flips = p->flips + (carried >> 3 & p->palette_carries);
++        unsigned piece_palette = (carried & 7) | palette;
++        nshvc_sprite *s = &list[i];
++
++        memset(s, 0, sizeof *s);
++        s->x = p->x;
++        s->y = p->y;
++        s->width = s->height = (uint16_t)(p->large ? 2 : 1);
++        if (slot) {
++            s->tiles = video_slot_tiles(slot);
++            s->tile = (uint16_t)(SLOT_TILES * ((slot - 5) % SLOT_SET_SLOTS) + p->tile);
++            s->palette = piece_palette == SLOT_OWN_PALETTE ? slot + 3 : (uint32_t)piece_palette;
++        } else {
++            s->tiles = video_sprite_tiles();
++            s->tile = (uint16_t)(256 + (tile & 0x1FF));
++            s->palette = (uint8_t)piece_palette;
++        }
++        s->hflip = (uint8_t)(flips & 1);
++        s->vflip = (uint8_t)(flips >> 1 & 1);
++    }
++    nshvc_hd_pose(list, n, a->kind, over, TILES);
++}
++
++static uint8_t shown[256][256][32];      /* by set and kind, the pictures shown */
++static const char *shown_to;
++
++static void shown_write(void)
++{
++    FILE *f = fopen(shown_to, "w");
++
++    if (!f)
++        return;
++    for (unsigned s = 0; s < 256; s++)
++        for (unsigned k = 0; k < 256; k++)
++            for (unsigned p = 0; p < 256; p++)
++                if (shown[s][k][p >> 3] >> (p & 7) & 1)
++                    fprintf(f, "%u %u %u\n", s, k, p);
++    fclose(f);
++}
++
++static void begin(const char *table)
++{
++    FILE *f = fopen(table, "r");
++    unsigned s, k, p;
++
++    while (f && fscanf(f, "%u %u %u", &s, &k, &p) == 3)
++        shown[s & 255][k & 255][(p & 255) >> 3] |= (uint8_t)(1u << (p & 7));
++    if (f)
++        fclose(f);
++}
++
++void HdPosesSweep(void)
++{
++    static int wanted = -1;
++    static uint64_t *seen;
++    static unsigned nseen, cap;
++
++    if (wanted < 0) {
++        const char *table = getenv("ALADDIN_DEV_HDPOSES");
++
++        wanted = table != NULL;
++        if (table)
++            begin(table);
++        else if ((shown_to = getenv("ALADDIN_DEV_HDPOSES_SEEN")) != NULL)
++            atexit(shown_write);
++    }
++    if (shown_to)
++        for (unsigned k = 0; k < ACTOR_RECORDS; k++) {
++            const Actor *a = &g.actors[k];
++
++            if (a->state && (a->anim_flags & 0x08) && !(a->flags & 0x40))
++                shown[g.anim_set_of_kind[a->kind]][a->kind][a->picture >> 3] |= (uint8_t)(1u << (a->picture & 7));
++        }
++    if (!wanted)
++        return;
++    for (unsigned k = 0; k < ACTOR_RECORDS; k++) {
++        Actor a = g.actors[k];
++        uint64_t key;
++        unsigned i, least = 512;
++        uint32_t c[16], slot = look_slot(a.look);
++        int top = 0;
++
++        if (!a.state || !(a.anim_flags & 0x08))
++            continue;
++        if ((a.flags & 0x40) && !sends[a.kind])
++            continue;
++        /* its colours: once more when they are others */
++        nshvc_hd_colours(slot && (a.look >> 9 & 7) == SLOT_OWN_PALETTE ? slot + 3 : a.look >> 9 & 7, c);
++        key = (uint64_t)a.kind << 56 ^ (uint64_t)a.gfx_base << 40 ^ (uint64_t)a.look << 20 ^ (uint64_t)(a.flags & 0x40) << 9 ^
++              (a.flags & 0x40 ? a.own_pictures.at : 0) ^ (uint64_t)g.level << 33;
++        for (i = 1; i < 16; i++) {
++            key = (key ^ (c[i] & 0xF0F0F0u)) * 0x9E3779B97F4A7C15ull;
++            key ^= key >> 31;
++            top = (int)(c[i] >> 16 & 255) > top ? (int)(c[i] >> 16 & 255) : top;
++        }
++        if (top < 96)
++            continue;           /* a fade, or no colours yet */
++        for (i = 0; i < nseen && seen[i] != key; i++)
++            ;
++        if (i < nseen)
++            continue;
++        if (nseen == cap && !(seen = realloc(seen, (cap += 1024) * sizeof *seen)))
++            exit(1);
++        seen[nseen++] = key;
++        for (i = 0; i < 256 && i * 2 < least; i++) {
++            uint16_t at = (uint16_t)(a.gfx_base + i * 2), w;
++
++            if (at + 1u >= sizeof g.actor_pictures)
++                break;
++            w = (uint16_t)(g.actor_pictures[at] | g.actor_pictures[at + 1] << 8);
++            if (w < least)
++                least = w;
++            a.picture = (uint8_t)i;
++            a.picture_gfx = (uint16_t)(w + a.gfx_base);
++            memset(over, 0, sizeof over);
++            if (a.flags & 0x40 ? !own_tiles(&a, (uint8_t)i)
++                               : !(shown[g.anim_set_of_kind[a.kind]][a.kind][i >> 3] >> (i & 7) & 1))
++                continue;
++            pose(&a);
++        }
++    }
++}
+diff --git a/native/aladdin/src/video/hd_poses.h b/native/aladdin/src/video/hd_poses.h
+new file mode 100644
+index 0000000..2759623
+--- /dev/null
++++ b/native/aladdin/src/video/hd_poses.h
+@@ -0,0 +1,7 @@
++/* hd_poses.h: a developer's sweep of the actors' poses for the high-resolution art (hd_poses.c) */
++#ifndef HD_POSES_H
++#define HD_POSES_H
++#include <stdint.h>
++void HdPosesSends(uint8_t kind, uint8_t how);
++void HdPosesSweep(void);
++#endif
+diff --git a/native/aladdin/src/video/video.c b/native/aladdin/src/video/video.c
+index 80186d7..c07d996 100644
+--- a/native/aladdin/src/video/video.c
++++ b/native/aladdin/src/video/video.c
+@@ -16,6 +16,7 @@
+ #include "system/system.h"
+ #include "video/between.h"
+ #include "video/level_maps.h"
++#include "video/hd_poses.h"
+ #include "video/video.h"
+ #include "video/video_internal.h"
+ #include "video/view.h"
+@@ -1094,6 +1095,9 @@ void video_draw(void)
+         nshvc_sprites_set(shown_sprites, shown_count, 0);
+     }
+ 
++    nshvc_hd_sprites(shown_sprites, shown_owner, shown_count);     /* for the high-resolution art to be made (NSHVC_HD_DUMP) */
++    HdPosesSweep();
++
+     if (top && !video_level_view()) {
+         nshvc_line(lit, NSHVC_LINE_BLANK, g.blank);
+         nshvc_line(lit, NSHVC_LINE_BRIGHTNESS, (int32_t)(between_brightness() >> 8));
+diff --git a/native/checks/pause_check/pause_check.c b/native/checks/pause_check/pause_check.c
+index 1ff8faf..b010539 100644
+--- a/native/checks/pause_check/pause_check.c
++++ b/native/checks/pause_check/pause_check.c
+@@ -138,7 +138,7 @@ int main(int argc, char **argv)
+         v.col = v.keys && !strchr(argv[5], 'b') ? MENU_COL_KEY : MENU_COL_CTL;
+         v.asking = strchr(argv[5], 'p') && chosen < MENU_ROWS ? chosen : -1;
+         v.full_offered = 1;
+-        v.full_on = 1;
++        v.full_on = 1; v.hd_offered = 1; v.hd_on = 1; v.easy_jumps = 1;
+         v.rows = (int)(sizeof k_rows / sizeof k_rows[0]);
+         if (v.asking >= 0)
+             snprintf(v.hint, sizeof v.hint, "PRESS A %s FOR %s   ESC CANCEL", v.col == MENU_COL_KEY ? "KEY" : "BUTTON",

@@ -1,0 +1,12 @@
+Aladdin 4K recomp
+Copyright (C) 2026 Matheus Pavanetti
+
+This program is free software: you can redistribute it and/or modify it under the terms of the GNU Affero General Public
+License as published by the Free Software Foundation, version 3 of the License. See LICENSE for the full text. It comes
+WITHOUT ANY WARRANTY.
+
+patches/engine.patch changes nativeshvc, Copyright (C) 2026 Jeffrey Wilbur, GNU AGPL version 3:
+https://github.com/jeff-strutb/nativeshvc
+
+patches/game.patch changes aladdinsvhc by Jeffrey Wilbur, CC0 1.0: https://github.com/jeff-strutb/aladdinsvhc
+That patch is CC0 1.0 too.

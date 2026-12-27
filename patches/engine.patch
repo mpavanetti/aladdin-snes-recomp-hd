@@ -1,0 +1,1322 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 42719b3..62b4572 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -41,6 +41,7 @@ add_library(nshvc STATIC
+   src/engine/jobs.c
+   src/engine/picture.c
+   src/engine/compose.c
++  src/engine/hd.c
+   src/engine/report.c
+   src/engine/sound.c
+   src/engine/input.c
+diff --git a/include/nshvc/nshvc.h b/include/nshvc/nshvc.h
+index 2d50047..80ac15e 100644
+--- a/include/nshvc/nshvc.h
++++ b/include/nshvc/nshvc.h
+@@ -370,6 +370,15 @@ typedef struct nshvc_sprite {
+                                        rows a line strip holds go by the whole x and y. 0: the whole place alone */
+ } nshvc_sprite;
+ void nshvc_sprites_set(const nshvc_sprite *list, uint32_t count, uint32_t first_priority);
++
++/* High-resolution art (hd.c, not in the original engine): shown or not, whether there is any, and for making it the
++   sprites with whose each is (NSHVC_HD_DUMP) */
++void nshvc_hd_show(int show);
++int nshvc_hd_shown(void);
++int nshvc_hd_any(void);            /* whether there is a pack at all */
++void nshvc_hd_sprites(const nshvc_sprite *list, const uint8_t *owner, uint32_t count);
++void nshvc_hd_pose(const nshvc_sprite *list, uint32_t count, uint32_t whose, const uint8_t *const *over, uint32_t overs);
++void nshvc_hd_colours(uint32_t sprite_palette, uint32_t *rgb16);
+ /* whether the sprites are on the main and the sub screen; until set, main only */
+ void nshvc_sprites_show(uint8_t main_screen, uint8_t sub_screen);
+ /* the SNES's OBJ interlace (6.1), per picture like the other sprite-wide settings and off until set: each sprite is
+diff --git a/src/engine/compose.c b/src/engine/compose.c
+index fbe0611..51015c8 100644
+--- a/src/engine/compose.c
++++ b/src/engine/compose.c
+@@ -53,9 +53,11 @@
+ #include <stdlib.h>
+ #include <string.h>
+ 
++#include <stdio.h>
+ #include "engine.h"
+ #include "host.h"
+ #include "picture.h"
++#include "hd.h"
+ #include "shaders/programs.h"
+ 
+ static rr_frame *F;
+@@ -877,6 +879,7 @@ static void emit_tiles(int v, const eng_state *s, int n, int x0, int y0, int x1,
+         d->instances = (uint32_t)((bx1 - bx0 + 1) * (by1 - by0 + 1));
+     } else {
+         int pass;
++        uint32_t hd_at = 0;
+         for (pass = 0; pass < 2; pass++) {
+             int sxs, sys, c0, c1, rows;
+             double offx, offy;
+@@ -899,6 +902,19 @@ static void emit_tiles(int v, const eng_state *s, int n, int x0, int y0, int x1,
+             u->i[6][1] = (int32_t)class_words(s->l[n].tiles.id);
+             u->i[6][2] = (int32_t)eng_tiles_of[s->l[n].tiles.id].count;
+             d->instances = (uint32_t)((c1 - c0 + 1) * rows);
++            if (!pass && eng_hd_active() && !opt_on(s, n) && sxs == 1 && sys == 1 && c1 >= c0 && rows > 0) {
++                size_t k = (size_t)(c1 - c0 + 1) * (size_t)rows, mark = F->data_words;
++                hd_at = words(k);
++                if (!eng_hd_layer(a, bpp_of[s->m][n], c0, (int)floor((sys * y0 + offy) / 8.0), c1 - c0 + 1, rows, &F->data[hd_at])) {
++                    F->data_words = mark;
++                    hd_at = 0;
++                }
++            }
++            if (!pass && eng_hd_active() && opt_on(s, n) && sxs == 1 && sys == 1)
++                hd_at = 0u - eng_hd_map(a, bpp_of[s->m][n]);        /* negative: by the map's place, not the instance's */
++            u->i[6][3] = (int32_t)hd_at;
++            u->i[2][3] = (int32_t)eng_hd_palettes();
++            d->tex[6] = (int32_t)eng_hd_texture();
+             rect_of(u, (float)x0, (float)y0, (float)x1, (float)y1);
+             u->f[3][0] = flag_of(v, s, n);
+             colour_set(u, d, v, s);
+@@ -1520,6 +1536,11 @@ static void emit_m7(const Ctx *c, const eng_state *s, int x0, int y0, int x1, in
+             m7_fields(u, d, s, k);
+             /* where it is drawn smaller than its texels: the plane in colour, filtered */
+             u->i[7][0] = m7_filtered(s, k, d, u);
++            /* high-resolution art for it (hd.c): where the plane's cells and the packs' palettes start */
++            if (k == 1 && eng_hd_active() && !s->l[0].direct_colour && !d->tex[6] && (u->i[0][0] = (int32_t)eng_hd_plane(&s->m7, s->pal)) != 0) {
++                u->i[0][1] = (int32_t)eng_hd_palettes();
++                d->tex[6] = (int32_t)eng_hd_texture();
++            }
+             rect_of(u, (float)a, (float)b, (float)e, (float)f);
+             u->f[3][0] = flag_of(v, s, n);
+             u->f[3][1] = depth_of(n ? 1 : 3);
+@@ -1537,8 +1558,9 @@ static int field;
+ /* ---- sprites ---- */
+ /* a piece of a sprite: ten words, the sprite's palette (6.8, any number) in the fifth, its place's fraction in 256ths
+    (6.10) in the last two */
+-typedef struct { int32_t x0, y0, x1, y1; uint32_t pal; int32_t ly; uint32_t size, n; int32_t xs, ys; } Piece;
+-#define PIECE_WORDS 10
++typedef struct { int32_t x0, y0, x1, y1; uint32_t pal; int32_t ly; uint32_t size, n; int32_t xs, ys; uint32_t hd; } Piece;
++#define PIECE_WORDS 11       /* the last: the frame's word where its sprite's high-resolution cells are, or 0 (hd.c) */
++static uint32_t piece_hd;
+ static uint32_t ext_at;             /* the frame's words holding, for each palette version, the rows of the palette texture of its pages past entry 255 */
+ typedef struct { uint32_t first, count, tiles, solid; } Run;
+ static Piece *pieces;
+@@ -1579,6 +1601,7 @@ static void piece_add(const nshvc_sprite *s, int r0, int k0, int k1, int cols)
+     p = &pieces[npieces++];
+     p->x0 = s->x;
+     p->xs = s->x_sub;
++    p->hd = piece_hd;
+     p->ys = s->y_sub;
+     p->y0 = r0;
+     p->x1 = s->x + cols * 8;
+@@ -1702,6 +1725,12 @@ static void sprite_pieces(void)
+         size_t before = npieces;
+         uint32_t solid;
+         if (s->tiles.id && s->tiles.id < eng_ntiles && s->width && s->height) {
++            uint32_t hd[64];
++            piece_hd = 0;
++            if (s->width <= 8 && s->height <= 8 && eng_hd_texture() && eng_hd_sprite(s, hd)) {
++                piece_hd = words((size_t)s->width * s->height);
++                memcpy(&F->data[piece_hd], hd, (size_t)s->width * s->height * 4);
++            }
+             for (k = 0; k <= rows; k++) {
+                 int rr = k < rows ? sprite_row(s, k) : -1, c = k < rows ? cols_of[at + (size_t)k] : 0;
+                 /* without screen interlace, OBJ interlace puts a different texel row on each screen row: a piece a row */
+@@ -1807,6 +1836,8 @@ static void spr_group(const Ctx *c, const eng_state *s, const float *box)
+         u->i[1][3] = P->ext_pages;
+         d->tex[0] = (int32_t)P->palette_tex;
+         d->tex[3] = (int32_t)t->tex;
++        d->tex[6] = (int32_t)eng_hd_texture();
++        u->i[2][0] = (int32_t)eng_hd_palettes();
+         d->instances = runs[k].count;
+         colour_set(u, d, v, s);
+         pal_set(u, (int)box[0], (int)box[1], (int)box[2], (int)box[3]);
+@@ -2911,6 +2942,7 @@ void eng_compose(rr_frame *f, const eng_picture *p)
+     window_table();
+     memset(list_put, 0, sizeof list_put);
+     memset(cls_put, 0, sizeof cls_put);
++    eng_hd_frame(F, p);
+     sprite_pieces();
+     image_passes();
+     plane_pass();
+diff --git a/src/engine/hd.c b/src/engine/hd.c
+new file mode 100644
+index 0000000..01f2812
+--- /dev/null
++++ b/src/engine/hd.c
+@@ -0,0 +1,663 @@
++/* hd.c: high-resolution art (hd.h). Runs on the game thread, as compose.c.
++ *
++ * The pack (hd.pak beside the game, or NSHVC_HD): "NHD1", then words: cells a layer's side, cells, palettes, keys,
++ * layers; the palettes (16 words of 0xRRGGBB each); the keys (64 bits, then a word: cell | palette << 20, and a word
++ * of 0); then each layer's HD_SIDE x HD_SIDE texels, BGRA. tools/bake.py writes it and makes the same keys.
++ *
++ * NSHVC_HD_DUMP=DIR writes what is drawn and not in the pack, for tools/bake.py. */
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include "engine.h"
++#include "host.h"
++#include "hd.h"
++
++#define SEED 0x9E3779B97F4A7C15ull
++#define M1 0xFF51AFD7ED558CCDull
++#define M2 0xC4CEB9FE1A85EC53ull
++
++static uint64_t mix(uint64_t a, uint64_t b)
++{
++    a = (a ^ (b * SEED)) * M2;
++    return a ^ (a >> 29);
++}
++
++static uint64_t swap64(uint64_t v) { return __builtin_bswap64(v); }
++
++/* a tile's texels' hash as drawn: how 0 to 3, hflip | vflip << 1; 0 for a blank one */
++static uint64_t tile_hash(const uint8_t *px, int how)
++{
++    uint64_t h = SEED, r, any = 0;
++    int y;
++    for (y = 0; y < 8; y++) {
++        memcpy(&r, px + (how & 2 ? 7 - y : y) * 8, 8);
++        any |= r;
++        h = (h ^ (how & 1 ? swap64(r) : r)) * M1;
++        h ^= h >> 32;
++    }
++    return any ? h | 1u : 0;
++}
++
++static uint32_t writes, frames_seen;     /* tiles written, and pictures, so far */
++
++void eng_hd_tile(eng_tiles *o, uint32_t n, const uint8_t *px)
++{
++    int k;
++    if (o->tpp != 1)
++        return;
++    memcpy(o->px + (size_t)n * 64, px, 64);
++    writes++;
++    for (k = 0; k < 4; k++)
++        o->hash[(size_t)n * 4 + (size_t)k] = tile_hash(px, k);
++}
++
++/* ---- sets of 64-bit keys ---- */
++typedef struct { uint64_t *k; uint32_t *v; uint32_t cap, n; } Set;
++
++static int set_find(const Set *s, uint64_t k, uint32_t *v)
++{
++    uint32_t i;
++    if (!s->cap)
++        return 0;
++    for (i = (uint32_t)(k >> 20) & (s->cap - 1); s->k[i]; i = (i + 1) & (s->cap - 1))
++        if (s->k[i] == k) {
++            if (v)
++                *v = s->v[i];
++            return 1;
++        }
++    return 0;
++}
++
++static void set_put(Set *s, uint64_t k, uint32_t v)
++{
++    uint32_t i;
++    if (s->n * 2 >= s->cap) {
++        Set b = { 0 };
++        b.cap = s->cap ? s->cap * 2 : 4096;
++        b.k = (uint64_t *)calloc(b.cap, sizeof *b.k);
++        b.v = (uint32_t *)calloc(b.cap, sizeof *b.v);
++        if (!b.k || !b.v)
++            exit(70);
++        for (i = 0; i < s->cap; i++)
++            if (s->k[i])
++                set_put(&b, s->k[i], s->v[i]);
++        free(s->k);
++        free(s->v);
++        *s = b;
++    }
++    for (i = (uint32_t)(k >> 20) & (s->cap - 1); s->k[i] && s->k[i] != k; i = (i + 1) & (s->cap - 1))
++        ;
++    if (!s->k[i])
++        s->n++;
++    s->k[i] = k;
++    s->v[i] = v;
++}
++
++/* ---- the pack ---- */
++static FILE *pack;
++static Set cells;
++static uint32_t tex, layers, layers_in, npal, *pal, pal_at, ncells;
++static int looked, on = 1;
++static const char *dump;
++static rr_frame *F;
++static const eng_picture *P;
++
++static void pack_open(void)
++{
++    char path[1400], magic[4];
++    uint32_t head[5], i, *keys;
++    const char *e = getenv("NSHVC_HD");
++    looked = 1;
++    dump = getenv("NSHVC_HD_DUMP");
++    if (e)
++        snprintf(path, sizeof path, "%s", e);
++    else
++        snprintf(path, sizeof path, "%s/hd.pak", host_resource_dir());
++    if (!(pack = fopen(path, "rb")))
++        return;
++    if (fread(magic, 1, 4, pack) != 4 || memcmp(magic, "NHD1", 4) || fread(head, 4, 5, pack) != 5 || head[0] != HD_ROW ||
++        head[2] > 2048 || head[3] > 1u << 24 || !head[4] || head[4] > 1024)
++        goto bad;
++    ncells = head[1];
++    npal = head[2];
++    pal = (uint32_t *)malloc((size_t)npal * 64 + 4);
++    keys = (uint32_t *)malloc((size_t)head[3] * 16 + 4);
++    if (!pal || !keys || fread(pal, 64, npal, pack) != npal || fread(keys, 16, head[3], pack) != head[3])
++        goto bad;
++    for (i = 0; i < head[3]; i++)
++        set_put(&cells, keys[i * 4] | (uint64_t)keys[i * 4 + 1] << 32, keys[i * 4 + 2]);
++    free(keys);
++    layers = head[4];
++    return;
++bad:
++    fprintf(stderr, "nativeshvc: %s is not a pack of high-resolution art this build reads\n", path);
++    fclose(pack);
++    pack = NULL;
++    cells.n = 0;
++    layers = 0;
++}
++
++void nshvc_hd_show(int show) { on = show != 0; }
++int nshvc_hd_any(void) { return layers != 0; }
++int nshvc_hd_shown(void) { return on && layers != 0; }
++
++int eng_hd_active(void) { return (on && layers_in) || dump; }
++uint32_t eng_hd_texture(void) { return on && layers_in ? tex : 0; }
++uint32_t eng_hd_palettes(void) { return pal_at; }
++
++/* n words put in the frame's: where */
++static uint32_t put_words(const uint32_t *v, uint32_t n)
++{
++    size_t at = F->data_words;
++    if (at + n > F->data_cap) {
++        size_t cap = F->data_cap ? F->data_cap : 4096;
++        while (cap < at + n)
++            cap *= 2;
++        if (!(F->data = (uint32_t *)realloc(F->data, cap * 4)))
++            exit(70);
++        F->data_cap = cap;
++    }
++    memcpy(F->data + at, v, (size_t)n * 4);
++    F->data_words = at + n;
++    return (uint32_t)at;
++}
++
++void eng_hd_frame(rr_frame *f, const eng_picture *p)
++{
++    int k;
++    F = f;
++    P = p;
++    frames_seen++;
++    if (!looked)
++        pack_open();
++    /* the layers come in two a picture: the art shows as it arrives */
++    for (k = 0; k < 2 && pack && layers_in < layers; k++) {
++        uint8_t *to;
++        size_t n = (size_t)HD_SIDE * HD_SIDE * 4;
++        if (!tex) {
++            tex = eng_texture_id();
++            eng_texture_array(f, tex, HD_SIDE, HD_SIDE, layers, 0);
++        }
++        to = eng_texture_write(f, tex, 0, 0, HD_SIDE, HD_SIDE, 4);
++        f->texops[f->ntexops - 1].layers = layers_in;
++        if (fread(to, 1, n, pack) != n)
++            memset(to, 0, n);
++        if (++layers_in == layers) {
++            fclose(pack);
++            pack = NULL;
++        }
++    }
++    if (eng_hd_texture())
++        pal_at = put_words(pal, npal * 16);
++}
++
++/* a palette against the pack's: the nearest one's number and one, each taken at its full brightness, so a fade's step is
++   its palette still. Remembered by its colours. n colours, 0xRRGGBB, the first see-through */
++static int top_of(const uint32_t *c, uint32_t n)
++{
++    uint32_t i, t = 1;
++    for (i = 1; i < n; i++) {
++        uint32_t r = c[i] >> 16 & 255u, g = c[i] >> 8 & 255u, b = c[i] & 255u;
++        t = r > t ? r : t;
++        t = g > t ? g : t;
++        t = b > t ? b : t;
++    }
++    return (int)t;
++}
++
++static int apart(uint32_t a, int ta, uint32_t b, int tb)
++{
++    int k, m = 0;
++    for (k = 0; k < 24; k += 8) {
++        int d = (int)(a >> k & 255u) * 255 / ta - (int)(b >> k & 255u) * 255 / tb;
++        d = d < 0 ? -d : d;
++        m = d > m ? d : m;
++    }
++    return m;
++}
++
++static uint32_t pal_near(const uint32_t *c, uint32_t n)
++{
++    static Set known;
++    static int *tops;
++    uint64_t h = SEED;
++    uint32_t i, k, v, best = 0;
++    int t, least = 1 << 30;
++    if (!npal)
++        return 0;
++    for (i = 1; i < n; i++)
++        h = mix(h, (c[i] & 0xFFFFFFu) + 1u);
++    h |= 1u;
++    if (set_find(&known, h, &v))
++        return v;
++    if (!tops) {
++        if (!(tops = (int *)malloc(npal * sizeof *tops)))
++            exit(70);
++        for (k = 0; k < npal; k++)
++            tops[k] = top_of(pal + (size_t)k * 16, 16);
++    }
++    t = top_of(c, n);
++    for (k = 0; k < npal; k++) {
++        const uint32_t *q = pal + (size_t)k * 16;
++        int sum = 0;
++        if (q[0] >> 24)
++            continue;           /* a row of a Mode 7 picture's 256 */
++        for (i = 1; i < 16 && sum < least; i++)
++            sum += apart(i < n ? c[i] & 0xFFFFFFu : 0, t, q[i], tops[k]);
++        if (sum < least) {
++            least = sum;
++            best = k + 1;
++        }
++    }
++    if (known.n < 1u << 18)
++        set_put(&known, h, best);
++    return best;
++}
++
++static uint32_t found(uint64_t k)
++{
++    uint32_t v;
++    if (!layers_in || !set_find(&cells, k, &v) || (v & 0xFFFFFu) >= (uint64_t)layers_in * HD_LAYER_CELLS)
++        return 0;
++    return v + 1;       /* 0 is none: the cell's number is kept one up */
++}
++
++/* a cell's word with its top bit set where the colours it was made with are not these: the shader moves them then */
++static uint32_t moved(uint32_t v, const uint32_t *c, uint32_t n)
++{
++    static uint32_t last_v, last_c[16], last_n, last;
++    const uint32_t *q = pal + (size_t)(v >> 20 & 2047u) * 16;
++    uint32_t i, d = 0;
++    if (!v)
++        return 0;
++    if (last_v == (v >> 20) + 1 && last_n == n && !memcmp(last_c, c, n * 4))
++        return v | last;
++    for (i = 1; i < n; i++)
++        d |= (c[i] ^ q[i]) & 0xFFFFFFu;
++    last_v = (v >> 20) + 1;
++    last_n = n;
++    memcpy(last_c, c, n * 4);
++    last = d ? 1u << 31 : 0;
++    return v | last;
++}
++
++/* the art made with that palette, else the plain one */
++static uint32_t found_as(uint64_t k, uint32_t palette)
++{
++    uint32_t v = palette ? found(mix(k, palette) | 1u) : 0;
++    return v ? v : found(k);
++}
++
++/* ---- what is drawn and not in the pack, written for the art to be made ---- */
++static Set seen;
++static uint32_t dumped;
++
++/* palettes seen, those alike as one: 0 for one too dark to make art from */
++static uint32_t pal_class(const uint32_t *c, uint32_t n)
++{
++    static uint32_t had[4096][16], nhad;
++    static int tops[4096];
++    uint32_t i, k;
++    int t = top_of(c, n);
++    if (t < 64)
++        return 0;
++    for (k = 0; k < nhad; k++) {
++        for (i = 1; i < 16 && apart(i < n ? c[i] & 0xFFFFFFu : 0, t, had[k][i], tops[k]) <= 20; i++)
++            ;
++        if (i == 16 && tops[k] * 10 >= t * 9)
++            return k + 1;
++    }
++    if (nhad == 4096)
++        return 4096;
++    for (i = 0; i < 16; i++)
++        had[nhad][i] = i && i < n ? c[i] & 0xFFFFFFu : 0;
++    tops[nhad] = t;
++    return ++nhad;
++}
++
++static void colours(FILE *o)
++{
++    fwrite(P->palettes, 4, 256, o);
++}
++
++static void dump_layer(const nshvc_layer *l, int bpp)
++{
++    const eng_map *m = &eng_maps_of[l->map.id];
++    const eng_tiles *t = &eng_tiles_of[l->tiles.id];
++    char path[1400];
++    uint32_t head[6] = { 0x314C4448u, m->w, m->h, t->count, (uint32_t)bpp, l->wrap };
++    FILE *o;
++    snprintf(path, sizeof path, "%s/L%06u.bin", dump, dumped++);
++    if (!(o = fopen(path, "wb")))
++        return;
++    fwrite(head, 4, 6, o);
++    fwrite(m->words, 4, (size_t)m->w * m->h, o);
++    fwrite(t->px, 64, t->count, o);
++    colours(o);
++    fclose(o);
++}
++
++/* ---- layers ---- */
++static uint64_t drawn(const eng_map *m, const eng_tiles *t, int x, int y, int bpp)
++{
++    uint32_t e;
++    uint64_t h;
++    x %= (int)m->w;
++    y %= (int)m->h;
++    e = m->words[(size_t)(y < 0 ? y + (int)m->h : y) * m->w + (size_t)(x < 0 ? x + (int)m->w : x)];
++    if ((e & 0xFFFFu) >= t->count)
++        return 0;
++    h = t->hash[(size_t)(e & 0xFFFFu) * 4 + ((e >> 20) & 3u)];
++    return h ? mix(h, ((e >> 16) & 7u) + 1u + (uint64_t)bpp * 16u) : 0;
++}
++
++static uint32_t pal_at_cell(const eng_map *m, int x, int y)
++{
++    x %= (int)m->w;
++    y %= (int)m->h;
++    return m->words[(size_t)(y < 0 ? y + (int)m->h : y) * m->w + (size_t)(x < 0 ? x + (int)m->w : x)] >> 16 & 7u;
++}
++
++uint32_t eng_hd_layer(const nshvc_layer *l, int bpp, int c0, int r0, int cols, int rows, uint32_t *out)
++{
++    const eng_map *m = &eng_maps_of[l->map.id];
++    const eng_tiles *t = &eng_tiles_of[l->tiles.id];
++    static uint64_t *d;
++    static size_t cap;
++    int x, y, i, j, w = cols + 2, fresh = 0;
++    uint32_t n = 0, near[8], cls[8], per = bpp == 2 ? 4u : 16u;
++    if (!m->words || !t->px || t->tpp != 1 || l->tile_size == 16 || bpp == 8 || cols <= 0 || rows <= 0) {
++        return 0;
++    }
++    if (cap < (size_t)w * (size_t)(rows + 2)) {
++        cap = (size_t)w * (size_t)(rows + 2) * 2;
++        free(d);
++        if (!(d = (uint64_t *)malloc(cap * sizeof *d)))
++            exit(70);
++    }
++    for (i = 0; i < 8; i++) {
++        near[i] = pal_near(P->palettes + (size_t)i * per, per);
++        cls[i] = dump ? pal_class(P->palettes + (size_t)i * per, per) : 0;
++    }
++    for (y = 0; y < rows + 2; y++)
++        for (x = 0; x < w; x++)
++            d[y * w + x] = drawn(m, t, c0 + x - 1, r0 + y - 1, bpp);
++    for (y = 0; y < rows; y++)
++        for (x = 0; x < cols; x++) {
++            uint64_t h = SEED, own = d[(y + 1) * w + x + 1];
++            uint32_t v = 0;
++            if (own) {
++                uint32_t p = pal_at_cell(m, c0 + x, r0 + y);
++                for (j = 0; j < 3; j++)
++                    for (i = 0; i < 3; i++)
++                        h = mix(h, d[(y + j) * w + x + i]);
++                h |= 1u;
++                if (!(v = found_as(h, near[p])))
++                    v = found_as(mix(own, 0x51u) | 1u, near[p]);
++                v = moved(v, P->palettes + (size_t)p * per, per);
++                if (dump && cls[p] && !set_find(&seen, mix(h, cls[p]) | 1u, NULL))
++                    fresh = 1;
++            }
++            out[y * cols + x] = v;
++            n += v != 0;
++        }
++    {   /* NSHVC_HD_MISS=1: how much of what is drawn the pack has, each layer each 200th picture */
++        static int miss = -1;
++        static uint32_t calls;
++        if (miss < 0)
++            miss = getenv("NSHVC_HD_MISS") != NULL;
++        if (miss && layers_in == layers && calls++ % 600 < 4) {
++            uint32_t want = 0;
++            for (y = 0; y < rows; y++)
++                for (x = 0; x < cols; x++)
++                    want += d[(y + 1) * w + x + 1] != 0;
++            fprintf(stderr, "hd: layer map %u tiles %u (%ux%u, %d bits): %u cells drawn, %u in the pack\n", l->map.id, l->tiles.id, m->w, m->h, bpp, want, n);
++        }
++    }
++    if (fresh) {
++        /* the whole map at once, every cell of it now seen */
++        int mx, my;
++        for (my = 0; my < (int)m->h; my++)
++            for (mx = 0; mx < (int)m->w; mx++) {
++                uint64_t h = SEED;
++                if (!drawn(m, t, mx, my, bpp))
++                    continue;
++                for (j = -1; j < 2; j++)
++                    for (i = -1; i < 2; i++)
++                        h = mix(h, drawn(m, t, mx + i, my + j, bpp));
++                set_put(&seen, mix(h | 1u, cls[pal_at_cell(m, mx, my)]) | 1u, 1);
++            }
++        dump_layer(l, bpp);
++    }
++    return on && layers_in ? n : 0;
++}
++
++/* kept from picture to picture while the map, the tiles and the palettes are the same */
++typedef struct { uint32_t *v, n, gen, writes, tiles, frame, at, found, layers; uint32_t pal[128]; } MapCells;
++
++uint32_t eng_hd_map(const nshvc_layer *l, int bpp)
++{
++    static MapCells kept[64];
++    const eng_map *m = &eng_maps_of[l->map.id];
++    MapCells *k = &kept[l->map.id & 63u];
++    uint32_t per = bpp == 2 ? 4u : 16u, n = m->w * m->h;
++    if (k->n != n || k->gen != m->gen || k->writes != writes || k->tiles != l->tiles.id || k->layers != layers_in ||
++        memcmp(P->palettes, k->pal, per * 32)) {
++        if (k->n != n) {
++            free(k->v);
++            if (!(k->v = (uint32_t *)malloc((size_t)n * 4)))
++                exit(70);
++        }
++        k->n = n;
++        k->gen = m->gen;
++        k->writes = writes;
++        k->tiles = l->tiles.id;
++        k->layers = layers_in;
++        k->frame = 0;
++        memcpy(k->pal, P->palettes, per * 32);
++        k->found = eng_hd_layer(l, bpp, 0, 0, (int)m->w, (int)m->h, k->v);
++    }
++    if (!k->found)
++        return 0;
++    if (k->frame != frames_seen) {
++        k->frame = frames_seen;
++        k->at = put_words(k->v, n);
++    }
++    return k->at;
++}
++
++/* ---- Mode 7's plane ---- */
++#define PLANE 128
++#define PLANE_KEY 0x4D37u
++
++static uint64_t plane_key(const eng_map *m, const eng_tiles *t, int x, int y)
++{
++    uint64_t h = SEED;
++    int i, j;
++    if (!drawn(m, t, x, y, 8))
++        return 0;
++    for (j = -1; j < 2; j++)
++        for (i = -1; i < 2; i++)
++            h = mix(h, drawn(m, t, x + i, y + j, 8));
++    return mix(h, PLANE_KEY) | 1u;
++}
++
++/* a plane written, once in each set of colours */
++static void dump_plane(const eng_map *m, const eng_tiles *t, const uint32_t *c)
++{
++    static Set had;
++    uint32_t head[6] = { 0x314D4448u, m->w, m->h, t->count, 8, 0 };
++    uint64_t h = SEED;
++    char path[1400];
++    FILE *o;
++    int k;
++    for (k = 1; k < 256; k++)
++        h = mix(h, c[k] & 0xFFFFFFu);
++    for (k = 0; k < PLANE * PLANE; k++)
++        h = mix(h, drawn(m, t, k % PLANE, k / PLANE, 8));
++    if (set_find(&had, h | 1u, NULL))
++        return;
++    set_put(&had, h | 1u, 1);
++    snprintf(path, sizeof path, "%s/M%06u.bin", dump, dumped++);
++    if (!(o = fopen(path, "wb")))
++        return;
++    fwrite(head, 4, 6, o);
++    fwrite(m->words, 4, (size_t)m->w * m->h, o);
++    fwrite(t->px, 64, t->count, o);
++    fwrite(c, 4, 256, o);
++    fclose(o);
++}
++
++uint32_t eng_hd_plane(const nshvc_mode7 *l, int version)
++{
++    static struct { uint32_t v[PLANE * PLANE], map, tiles, gen, writes, layers, found, frame, at, colours[256]; } k;
++    const eng_map *m = &eng_maps_of[l->map.id];
++    const eng_tiles *t = &eng_tiles_of[l->tiles.id];
++    const uint32_t *c = P->palettes + (size_t)version * 256;
++    if (!m->words || !t->px || t->tpp != 1 || m->w != PLANE || m->h != PLANE || l->outside == 2)
++        return 0;
++    if (k.map != l->map.id || k.tiles != l->tiles.id || k.gen != m->gen || k.writes != writes || k.layers != layers_in ||
++        memcmp(k.colours, c, sizeof k.colours)) {
++        int i, j;
++        k.map = l->map.id;
++        k.tiles = l->tiles.id;
++        k.gen = m->gen;
++        k.writes = writes;
++        k.layers = layers_in;
++        k.frame = k.found = 0;
++        memcpy(k.colours, c, sizeof k.colours);
++        if (dump)
++            dump_plane(m, t, c);
++        for (i = 0; i < PLANE * PLANE; i++) {
++            uint64_t key = plane_key(m, t, i % PLANE, i / PLANE);
++            uint32_t e = key ? found(key) : 0;
++            if (e) {
++                const uint32_t *q = pal + (size_t)(e >> 20 & 2047u) * 16;
++                for (j = 1; j < 256 && !((c[j] ^ q[j]) & 0xFFFFFFu); j++)
++                    ;
++                e |= j < 256 ? 1u << 31 : 0;
++                k.found++;
++            }
++            k.v[i] = e;
++        }
++    }
++    if (!k.found || !on || !layers_in)
++        return 0;
++    if (k.frame != frames_seen) {
++        k.frame = frames_seen;
++        k.at = put_words(k.v, PLANE * PLANE);
++    }
++    return k.at;
++}
++
++/* ---- sprites ---- */
++static uint32_t block_tile(const nshvc_sprite *s, int col, int row)
++{
++    return ((uint32_t)s->tile & 0xFF00u) | ((((uint32_t)s->tile & 0xF0u) + (uint32_t)row * 16u) & 0xF0u) |
++           ((((uint32_t)s->tile & 0xFFu) + (uint32_t)col) & 0x0Fu);
++}
++
++static uint64_t block_hash(const nshvc_sprite *s)
++{
++    const eng_tiles *t = &eng_tiles_of[s->tiles.id];
++    uint64_t h = mix(SEED ^ 0x5B71u, (uint64_t)s->width << 8 | s->height), any = 0;
++    int x, y;
++    if (!s->tiles.id || s->tiles.id >= eng_ntiles || !t->px || t->tpp != 1 || !s->width || !s->height || s->width > 8 || s->height > 8)
++        return 0;
++    for (y = 0; y < s->height; y++)
++        for (x = 0; x < s->width; x++) {
++            uint32_t n = block_tile(s, x, y);
++            uint64_t k = n < t->count ? t->hash[(size_t)n * 4] : 0;
++            any |= k;
++            h = mix(h, k);
++        }
++    return any ? h : 0;
++}
++
++uint32_t eng_hd_sprite(const nshvc_sprite *s, uint32_t *out)
++{
++    uint64_t h = block_hash(s);
++    uint32_t n = 0, near, c[16];
++    int i;
++    if (!h || !eng_hd_texture())
++        return 0;
++    nshvc_hd_colours(s->palette, c);
++    near = pal_near(c, 16);
++    for (i = 0; i < s->width * s->height; i++) {
++        out[i] = moved(found_as(mix(h, (uint64_t)i + 1u) | 1u, near), c, 16);
++        n += out[i] != 0;
++    }
++    return n;
++}
++
++/* a figure's sprites written, once for each with its colours; over: texels by tile number in place of the set's (NULL: none) */
++static void dump_figure(const nshvc_sprite *list, uint32_t n, uint32_t whose, const uint8_t *const *over, uint32_t novers)
++{
++    static Set figures;
++    static const uint8_t none[64];
++    uint64_t f = SEED;
++    uint32_t j, bright = 0, head[3] = { 0x31534448u, n, whose };
++    char path[1400];
++    FILE *o;
++    int x, y;
++    for (j = 0; j < n; j++) {
++        const nshvc_sprite *s = &list[j];
++        const eng_tiles *t = &eng_tiles_of[s->tiles.id];
++        uint32_t c[16], k;
++        if (!s->tiles.id || s->tiles.id >= eng_ntiles || !t->px)
++            return;
++        nshvc_hd_colours(s->palette, c);
++        bright |= k = pal_class(c, 16);
++        f = mix(mix(f, k), (uint64_t)(uint32_t)(s->x - list[0].x) << 32 | (uint32_t)(s->y - list[0].y));
++        f = mix(f, (uint64_t)s->hflip | (uint64_t)s->vflip << 1 | (uint64_t)s->width << 8);
++        for (y = 0; y < s->height; y++)
++            for (x = 0; x < s->width; x++) {
++                uint32_t at = block_tile(s, x, y);
++                f = mix(f, at < novers && over[at] ? tile_hash(over[at], 0) : at < t->count ? t->hash[(size_t)at * 4] : 0);
++            }
++    }
++    if (!bright || set_find(&figures, f | 1u, NULL))
++        return;
++    set_put(&figures, f | 1u, 1);
++    snprintf(path, sizeof path, "%s/S%06u.bin", dump, dumped++);
++    if (!(o = fopen(path, "wb")))
++        return;
++    fwrite(head, 4, 3, o);
++    for (j = 0; j < n; j++) {
++        const nshvc_sprite *s = &list[j];
++        const eng_tiles *t = &eng_tiles_of[s->tiles.id];
++        int32_t w[6] = { s->x, s->y, s->width, s->height, (s->hflip != 0) | (s->vflip != 0) << 1, (int32_t)s->palette };
++        uint32_t c[16];
++        fwrite(w, 4, 6, o);
++        nshvc_hd_colours(s->palette, c);
++        fwrite(c, 4, 16, o);
++        for (y = 0; y < s->height; y++)
++            for (x = 0; x < s->width; x++) {
++                uint32_t at = block_tile(s, x, y);
++                fwrite(at < novers && over[at] ? over[at] : at < t->count ? t->px + (size_t)at * 64 : none, 1, 64, o);
++            }
++    }
++    fclose(o);
++}
++
++/* the sprites the game just set, a number for each saying whose it is: those of one owner are a figure, and its
++   picture is made whole */
++void nshvc_hd_sprites(const nshvc_sprite *list, const uint8_t *owner, uint32_t count)
++{
++    uint32_t i, j;
++    if (!dump)
++        return;
++    for (i = 0; i < count; i = j) {
++        for (j = i; j < count && owner[j] == owner[i]; j++)
++            ;
++        if (j - i <= 64)
++            dump_figure(list + i, j - i, owner[i], NULL, 0);
++    }
++}
++
++/* one pose of a figure that need not be on the screen (the game's sweep of all of them) */
++void nshvc_hd_pose(const nshvc_sprite *list, uint32_t n, uint32_t whose, const uint8_t *const *over, uint32_t novers)
++{
++    if (dump && n && n <= 64)
++        dump_figure(list, n, whose, over, novers);
++}
+diff --git a/src/engine/hd.h b/src/engine/hd.h
+new file mode 100644
+index 0000000..6a5da15
+--- /dev/null
++++ b/src/engine/hd.h
+@@ -0,0 +1,29 @@
++/* hd.h: high-resolution art in place of the tiles a game draws (hd.c). A pack holds cells of 8 x 8 game pixels,
++ * HD_SCALE texels a pixel, in full colour, found by what is drawn: a layer's cell by its tile's texels, palette
++ * number and its eight neighbours' (else by itself alone), a sprite's by the texels of its whole block. What the pack
++ * has not is drawn as before. The game's palette still counts: a texel's colour is moved by how far the palette's
++ * colour there is from the one the art was made with, so flashes, fades and cycles show. */
++#ifndef ENGINE_HD_H
++#define ENGINE_HD_H
++#include "picture.h"
++
++#define HD_SCALE 8
++#define HD_CELL (8 * HD_SCALE + 2)      /* a texel of the neighbour's on each side, for the filter */
++#define HD_SIDE 4096
++#define HD_ROW (HD_SIDE / HD_CELL)
++#define HD_LAYER_CELLS (HD_ROW * HD_ROW)
++
++void eng_hd_tile(eng_tiles *o, uint32_t n, const uint8_t *px);          /* a tile written: 64 texels */
++void eng_hd_frame(rr_frame *f, const eng_picture *p);                   /* once a picture, before its draws */
++uint32_t eng_hd_texture(void);                                          /* the cells, or 0 with no pack */
++uint32_t eng_hd_palettes(void);                                         /* the frame's word where the packs' palettes start */
++/* a layer's cells over cols x rows from tile column c0, row r0, into out (0: none); how many it found */
++uint32_t eng_hd_layer(const nshvc_layer *l, int bpp, int c0, int r0, int cols, int rows, uint32_t *out);
++/* the cells of a layer's whole map, one a map entry (for a layer whose columns go their own ways): the frame's word where
++   they start, or 0 */
++uint32_t eng_hd_map(const nshvc_layer *l, int bpp);
++/* the cells of Mode 7's plane, one a cell, as eng_hd_map; pal: its colours' version */
++uint32_t eng_hd_plane(const nshvc_mode7 *m, int pal);
++uint32_t eng_hd_sprite(const nshvc_sprite *s, uint32_t *out);           /* width x height cells, unflipped */
++int eng_hd_active(void);
++#endif
+diff --git a/src/engine/picture.c b/src/engine/picture.c
+index 5162242..1f7b442 100644
+--- a/src/engine/picture.c
++++ b/src/engine/picture.c
+@@ -16,6 +16,7 @@
+ #include "rr.h"
+ 
+ #define MAX_SPRITES 65536
++#include "hd.h"
+ #define MAX_SIDE 8192           /* a map's or image's width or height */
+ #define PAL_ROWS_MAX 16384u     /* the palette texture's rows: what the renderers' textures hold */
+ #define EXT_PAGES_MAX 12288u    /* entries 256 on, 256 to a page (a row of the palette texture): what a game can write; the rest
+@@ -298,6 +299,14 @@ nshvc_tiles nshvc_tiles_create(uint8_t bpp, uint32_t count, uint8_t tpp)
+         eng_report(call, "no memory for %u tiles' classes", count);
+         exit(70);
+     }
++    free(o->px);
++    free(o->hash);
++    o->px = NULL;
++    o->hash = NULL;
++    if (tpp == 1 && (!(o->px = (uint8_t *)calloc(count, 64)) || !(o->hash = (uint64_t *)calloc(count, 32)))) {
++        eng_report(call, "no memory for %u tiles", count);
++        exit(70);
++    }
+     eng_texture_create(&frames[cur], o->tex, o->cols * s, rows * s, RR_R8U, 0);
+     art_new(ART_TILES, r.id, (size_t)count * s * s);
+     return r;
+@@ -313,6 +322,7 @@ static void tiles_put(eng_tiles *o, uint32_t first, uint32_t count, const uint8_
+         uint32_t i, nz = 0, at = first + n;
+         for (i = 0; i < tb; i++)
+             nz += tx[i] != 0;
++        eng_hd_tile(o, at, tx);
+         o->cls[at >> 4] = (o->cls[at >> 4] & ~(3u << ((at & 15) * 2))) | (nz == 0 ? 0u : nz == tb ? 1u : 2u) << ((at & 15) * 2);
+     }
+     if (first == 0) {
+@@ -407,6 +417,11 @@ nshvc_map nshvc_map_create(uint32_t w, uint32_t h)
+     o->w = w;
+     o->h = h;
+     o->gen = 0;
++    free(o->words);
++    if (!(o->words = (uint32_t *)calloc((size_t)w * h, 4))) {
++        eng_report(call, "no memory for %u x %u", w, h);
++        exit(70);
++    }
+     eng_texture_create(&frames[cur], o->tex, w, h, RR_R32U, 0);
+     art_new(ART_MAP, r.id, (size_t)w * h * 4);
+     return r;
+@@ -426,10 +441,20 @@ static uint32_t *map_args(const char *call, nshvc_map m, uint32_t x, uint32_t y,
+     return (uint32_t *)(void *)eng_texture_write(&frames[cur], o->tex, x, y, w, h, 4);
+ }
+ 
++/* the same entries where the engine reads them (hd.c) */
++static void map_kept(uint32_t id, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint32_t *in)
++{
++    eng_map *o = &eng_maps_of[id];
++    uint32_t k;
++    for (k = 0; k < h; k++)
++        memcpy(o->words + ((size_t)y + k) * o->w + x, in + (size_t)k * w, (size_t)w * 4);
++}
++
+ /* a map's entries written, as the texture holds them */
+ static void map_wrote(nshvc_map m, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint32_t *out)
+ {
+     size_t across = eng_maps_of[m.id].w;
++    map_kept(m.id, x, y, w, h, out);
+     art_write(ART_MAP, m.id, x, y, w, h, (y * across + x) * 4, (size_t)w * 4, h, across * 4, out);
+ }
+ 
+@@ -1165,6 +1190,7 @@ void eng_picture_undo(void)
+             for (k = 0; k < u->h; k++)
+                 memcpy(art_of[ART_MAP][u->id] + (((size_t)u->y + k) * o->w + u->x) * 4, old + (size_t)k * u->w * 4, (size_t)u->w * 4);
+             memcpy(eng_texture_write(&frames[cur], o->tex, u->x, u->y, u->w, u->h, 4), old, (size_t)u->w * u->h * 4);
++            map_kept(u->id, u->x, u->y, u->w, u->h, (const uint32_t *)(const void *)old);
+             o->gen++;
+             break;
+         }
+@@ -1377,6 +1403,16 @@ static uint32_t bgra_of(uint32_t e)
+     return 0xFF000000u | (r << 3 | r >> 2) << 16 | (g << 3 | g >> 2) << 8 | (b << 3 | b >> 2);
+ }
+ 
++/* a sprite palette's 16 colours as they stand, 0xRRGGBB (hd.c) */
++void nshvc_hd_colours(uint32_t p, uint32_t *out)
++{
++    uint32_t i;
++    for (i = 0; i < 16; i++) {
++        uint64_t e = 128 + 16 * (uint64_t)p + i;
++        out[i] = e < 256 ? bgra_of(palette[e]) & 0xFFFFFFu : e - 256 < (uint64_t)ext_pages * 256 ? bgra_of(ext[e - 256]) & 0xFFFFFFu : 0;
++    }
++}
++
+ static eng_row *rows;
+ static size_t cap_rows;
+ static eng_part *parts;
+diff --git a/src/engine/picture.h b/src/engine/picture.h
+index 59adaa5..0fe144f 100644
+--- a/src/engine/picture.h
++++ b/src/engine/picture.h
+@@ -13,11 +13,12 @@
+ /* objects, each a texture */
+ /* R8U: `cols` tiles a row, 8 * tpp texels a side; tile0 the texel at each of
+    tile 0's 8 x 8 pixels' centres (Mode 7's outside), changed with tile0_gen */
+-typedef struct { uint32_t tex, count, bpp, tpp, cols, gen, tile0_gen; uint8_t tile0[64]; uint32_t *cls; } eng_tiles;
++typedef struct { uint32_t tex, count, bpp, tpp, cols, gen, tile0_gen; uint8_t tile0[64]; uint32_t *cls;
++    uint8_t *px; uint64_t *hash; } eng_tiles;    /* px, hash: its texels and each tile's hash as drawn, four flips (hd.c); NULL past one texel a pixel */
+ /* cls: each tile's class, two bits a tile, 16 a word, kept when the tile is written (once, never per
+    picture): ENG_TILE_BLANK every texel 0, ENG_TILE_SOLID none 0, ENG_TILE_MIXED both; a tile never written is blank */
+ enum { ENG_TILE_BLANK, ENG_TILE_SOLID, ENG_TILE_MIXED };
+-typedef struct { uint32_t tex, w, h, gen; } eng_map;                      /* R32U: tile | palette << 16 | priority << 19 | hflip << 20 | vflip << 21 */
++typedef struct { uint32_t tex, w, h, gen; uint32_t *words; } eng_map;                      /* R32U: tile | palette << 16 | priority << 19 | hflip << 20 | vflip << 21 */
+ typedef struct { uint32_t tex, w, h, format; } eng_image;                 /* BGRA8, or R8U indexed */
+ extern eng_tiles eng_tiles_of[ENG_OBJECTS];
+ extern eng_map eng_maps_of[ENG_OBJECTS];
+diff --git a/src/engine/shaders/hd.glsl b/src/engine/shaders/hd.glsl
+new file mode 100644
+index 0000000..2210df5
+--- /dev/null
++++ b/src/engine/shaders/hd.glsl
+@@ -0,0 +1,33 @@
++/* hd.glsl: high-resolution art (hd.c): cells of 8 x 8 game pixels in ta0, 8 texels a pixel, a texel of the
++   neighbour's on each side. e: the cell's number and one, | its base palette << 20, | 1 << 31 where that palette is not the one drawn with */
++vec4 hd_at(uint e, vec2 t)
++{
++    int n = int(e & 0xFFFFFu) - 1, r = n % 3844;
++    vec2 q = vec2(float(r % 62), float(r / 62)) * 66.0 + 1.0 + clamp(t, vec2(0.0), vec2(8.0)) * 8.0;
++    return textureLod(ta0, vec3(q / 4096.0, float(n / 3844)), 0.0);
++}
++
++/* the art at t (0-8 across the cell), span the pixel's reach in the same: the mean of four where a pixel covers more than a texel */
++vec4 hd_art(uint e, vec2 t, vec2 span)
++{
++    if (max(span.x, span.y) <= 0.16)
++        return hd_at(e, t);
++    vec2 a = span * 0.25, b = vec2(a.x, -a.y);
++    vec4 p = hd_at(e, t - a), q = hd_at(e, t + a), r = hd_at(e, t - b), s = hd_at(e, t + b);
++    float w = p.a + q.a + r.a + s.a;
++    return vec4(w > 0.0 ? (p.rgb * p.a + q.rgb * q.a + r.rgb * r.a + s.rgb * s.a) / w : p.rgb, w * 0.25);
++}
++
++/* colour c of the palette the art was made with; at: the frame's word the packs' palettes start at */
++vec3 hd_base(uint e, uint c, int at)
++{
++    uint v = word(at + int((e >> 20) & 2047u) * 16 + int(c & 15u));
++    return vec3(float((v >> 16) & 255u), float((v >> 8) & 255u), float(v & 255u)) / 255.0;
++}
++
++/* a soft curve over four texels: a colour's move spread wide, so the texels' own squares do not show through the art */
++vec4 hd_weights(float f)
++{
++    float g = 1.0 - f;
++    return vec4(g * g * g, 4.0 - 6.0 * f * f + 3.0 * f * f * f, 4.0 - 6.0 * g * g + 3.0 * g * g * g, f * f * f) / 6.0;
++}
+diff --git a/src/engine/shaders/mode7.frag b/src/engine/shaders/mode7.frag
+index 9730dd3..c2b4d6b 100644
+--- a/src/engine/shaders/mode7.frag
++++ b/src/engine/shaders/mode7.frag
+@@ -41,6 +41,56 @@ void add_texel(inout vec4 acc, ivec2 cell, float wt)
+     }
+ }
+ 
++#include "hd.glsl"
++
++/* the high-resolution art at t of the plane, premultiplied: the texel itself where a cell has none */
++vec4 plane_art(vec2 t)
++{
++    ivec2 cell = ivec2(floor(t / 8.0)), at = cell;
++    if (((cell.x | cell.y) & ~127) != 0) {
++        if (u.i[6].y != 0)
++            return vec4(0.0);
++        at &= 127;
++    }
++    uint e = word(u.i[0].x + at.y * 128 + at.x);
++    vec4 a = vec4(0.0);
++    if (e == 0u) {
++        add_texel(a, ivec2(floor(t)), 1.0);
++        return a;
++    }
++    a = hd_at(e, t - vec2(cell) * 8.0);
++    if ((e >> 31) != 0u) {      /* its colours are not those it was made with: moved as far, softly */
++        vec2 q = t - 0.5, f = fract(q);
++        ivec2 b = ivec2(floor(q));
++        vec4 x = hd_weights(f.x), y = hd_weights(f.y), m = vec4(0.0);
++        int base = u.i[0].y + int((e >> 20) & 2047u) * 16;
++        for (int j = 0; j < 4; j++)
++            for (int i = 0; i < 4; i++) {
++                uint c = m7_texel(b + ivec2(i, j) - 1, u.i[6].y, 0, u.i[6].z);
++                if (c == 0u || c > 255u)
++                    continue;
++                uint v = word(base + int(c));
++                vec3 was = vec3(float((v >> 16) & 255u), float((v >> 8) & 255u), float(v & 255u)) / 255.0;
++                m += vec4(palette(c, u.i[2].w) - was, 1.0) * (x[i] * y[j]);
++            }
++        if (m.a > 0.0)
++            a.rgb = clamp(a.rgb + m.rgb / m.a, 0.0, 1.0);
++    }
++    return vec4(a.rgb * a.a, a.a);
++}
++
++/* the art over the footprint: one read, or the mean of 4 or 16 where a pixel spans more of its texels (8 a texel of the plane's) */
++vec4 plane_hd(vec2 t, vec2 dx, vec2 dy)
++{
++    float l = max(length(dx), length(dy));
++    int n = l <= 0.16 ? 1 : l <= 0.36 ? 2 : 4;
++    vec4 acc = vec4(0.0);
++    for (int j = 0; j < n; j++)
++        for (int i = 0; i < n; i++)
++            acc += plane_art(t + dx * ((float(i) + 0.5) / float(n) - 0.5) + dy * ((float(j) + 0.5) / float(n) - 0.5));
++    return acc / float(n * n);
++}
++
+ /* The footprint: a parallelogram of centre t and edges dx and dy, in some texture's texels, and the share of its area in each
+    texel it touches, exactly. All of it is worked in coordinates from the texel the footprint starts in, so its numbers are a
+    few units and carry an error of about 1e-7 of a texel (the subtraction t - i0 is exact: both are within a factor of two of
+@@ -290,6 +340,8 @@ void main()
+     vec2 t = v_t + m7_line_round(int(floor(v_p.y)));
+     if (u.i[7].x != 0 && max(lx, ly) > 1.0)
+         acc = filtered(t, dx, dy);
++    else if (u.i[0].x != 0)
++        acc = plane_hd(t, dx, dy);
+     else
+         acc = magnified(t, dx, dy);
+     int m = cover_mask(acc.a);
+diff --git a/src/engine/shaders/mode7.vert b/src/engine/shaders/mode7.vert
+index bbf2962..5f2f2d9 100644
+--- a/src/engine/shaders/mode7.vert
++++ b/src/engine/shaders/mode7.vert
+@@ -18,6 +18,8 @@
+          its last row (before i[6].w) to the row below, each by those rows' own matrices: the
+          step at screen column x is f.xy + f.zw * x (within the strip the step is f[4].y, f[5].y); f.x of
+          1e30: no such row (no Mode 7, or off the picture), and the other side's step is the row's
++   i[0].x: the frame's word where the plane's high-resolution cells are, one each of its 128 x 128 (0: none), in ta0;
++         i[0].y: where the packs' palettes start (hd.glsl)
+    ti0: the plane; ti1: its tiles */
+ #include "common.glsl"
+ layout(location = 0) out vec2 v_t;
+diff --git a/src/engine/shaders/sprites.vert b/src/engine/shaders/sprites.vert
+index 1d25ab9..22e84e7 100644
+--- a/src/engine/shaders/sprites.vert
++++ b/src/engine/shaders/sprites.vert
+@@ -1,6 +1,6 @@
+ #version 450
+ #extension GL_GOOGLE_include_directive : require
+-/* sprites: an instance for each piece of a sprite, ten words: its
++/* sprites: an instance for each piece of a sprite, eleven words (the last its high-resolution cells', hd.c): its
+    rectangle (x0, y0, x1, y1) in screen pixels, the sprite's palette (any number: 6.8), the sprite's own row at
+    its top (y; its column is 0), the sprite's size in tiles (w | h << 16), tile |
+    priority << 19 | hflip << 21 | vflip << 22, and its place's fraction x, y in 256ths of a pixel (6.10): the piece is
+@@ -14,11 +14,11 @@
+    ti0: the tiles */
+ #include "common.glsl"
+ layout(location = 0) out vec2 v_t;
+-layout(location = 1) flat out uvec3 v_s;
++layout(location = 1) flat out uvec4 v_s;
+ layout(location = 2) out vec2 v_p;
+ void main()
+ {
+-    int k = u.i[0].x + gl_InstanceIndex * 10;
++    int k = u.i[0].x + gl_InstanceIndex * 11;
+     vec2 p0 = vec2(float(int(word(k))), float(int(word(k + 1)))), p1 = vec2(float(int(word(k + 2))), float(int(word(k + 3))));
+     vec2 l0 = vec2(0.0, float(int(word(k + 5))));
+     uint size = word(k + 6), n = word(k + 7);
+@@ -47,7 +47,7 @@ void main()
+         t.y = top - t.y;
+     }
+     v_t = t * float(u.i[0].z);
+-    v_s = uvec3(n, size, word(k + 4));
++    v_s = uvec4(n, size, word(k + 4), word(k + 10));
+     v_p = p;
+     gl_Position = clip_at(p, u.f[4][int((n >> 19) & 3u)]);
+ }
+diff --git a/src/engine/shaders/sprites_frag.glsl b/src/engine/shaders/sprites_frag.glsl
+index cc9bc1e..039c87a 100644
+--- a/src/engine/shaders/sprites_frag.glsl
++++ b/src/engine/shaders/sprites_frag.glsl
+@@ -7,7 +7,7 @@
+    Sprites' pieces and uniforms are sprites.vert's; i[1] (POW2): log2 of the texels a side and of the tiles a row */
+ #include "common.glsl"
+ layout(location = 0) in vec2 v_t;
+-layout(location = 1) flat in uvec3 v_s;
++layout(location = 1) flat in uvec4 v_s;
+ layout(location = 2) in vec2 v_p;
+ layout(location = 0) out vec4 o;
+ /* colour c (0-15) of sprite palette p: entry 128 + 16 p. Entries past 255 are in the pages of the palette texture's
+@@ -23,6 +23,14 @@ vec3 sprite_colour(uint p, uint c, int prow)
+         return vec3(0.0);
+     return texelFetch(tc0, ivec2(int(e & 255u), int(word(u.i[1].z + prow * u.i[1].w + int(page)))), 0).rgb;
+ }
++#include "hd.glsl"
++/* the texel at q (texels of the sprite, one a pixel), 0 see-through */
++uint sprite_texel(ivec2 q, uint tile, int cols)
++{
++    q = clamp(q, ivec2(0), ivec2(int(v_s.y & 0xFFFFu), int(v_s.y >> 16)) * 8 - 1);
++    uint t = (tile & 0xFF00u) | (((tile & 0xF0u) + uint(q.y >> 3) * 16u) & 0xF0u) | (((tile & 0xFFu) + uint(q.x >> 3)) & 0x0Fu);
++    return texelFetch(ti0, ivec2(int(t) % cols * 8 + (q.x & 7), int(t) / cols * 8 + (q.y & 7)), 0).r;
++}
+ void main()
+ {
+     vec2 hh = nshvc_half(v_p);    /* before anything discards */
+@@ -31,6 +39,34 @@ void main()
+     int ls = u.i[1].x, lc = u.i[1].y;
+ #endif
+     uint n = v_s.x, tile = n & 0xFFFFu, pal = v_s.z;
++    if (v_s.w != 0u) {
++        vec2 span = fwidth(v_t);
++        ivec2 at = clamp(ivec2(floor(v_t / 8.0)), ivec2(0), ivec2(int(v_s.y & 0xFFFFu), int(v_s.y >> 16)) - 1);
++        uint e = word(int(v_s.w) + at.y * int(v_s.y & 0xFFFFu) + at.x);
++        if (e != 0u) {
++            vec4 a = hd_art(e, v_t - vec2(at) * 8.0, span);
++#ifndef SOLID
++            int mk = cover_mask(a.a);
++            if (mk == 0)
++                discard;
++            gl_SampleMask[0] = mk;
++#endif
++            vec4 mv = vec4(0.0);
++            if ((e >> 31) != 0u) {
++                vec2 t = v_t - 0.5, f = fract(t);
++                ivec2 b = ivec2(floor(t)), end = ivec2(int(v_s.y & 0xFFFFu), int(v_s.y >> 16)) * 8 - 1;
++                vec4 x = hd_weights(f.x), y = hd_weights(f.y);
++                for (int j = 0; j < 4; j++)
++                    for (int i = 0; i < 4; i++) {
++                        uint c = sprite_texel(clamp(b + ivec2(i, j) - 1, ivec2(0), end), tile, cols) & 15u;
++                        if (c != 0u)
++                            mv += vec4(sprite_colour(pal, c, prow) - hd_base(e, c, u.i[2].x), 1.0) * (x[i] * y[j]);
++                    }
++            }
++            o = nshvc_maths(clamp(a.rgb + (mv.a > 0.0 ? mv.rgb / mv.a : vec3(0.0)), 0.0, 1.0), pal >= 4u ? u.f[3].x : u.f[3].y, v_p, hh);
++            return;
++        }
++    }
+     ivec2 last = ivec2(int(v_s.y & 0xFFFFu), int(v_s.y >> 16)) * s - 1;
+     ivec2 k;
+     vec2 w;
+diff --git a/src/engine/shaders/tiles.frag b/src/engine/shaders/tiles.frag
+index ac74bbe..08a2b06 100644
+--- a/src/engine/shaders/tiles.frag
++++ b/src/engine/shaders/tiles.frag
+@@ -8,13 +8,43 @@ layout(location = 1) flat in uvec2 v_e;
+ layout(location = 2) in vec2 v_p;
+ layout(location = 3) flat in ivec2 v_o;
+ layout(location = 0) out vec4 o;
++layout(location = 4) flat in uint v_h;
++layout(location = 5) in vec2 v_d;
+ #include "tiles_colour.glsl"
++#include "hd.glsl"
++
++/* how far the palette's colours here are from those the art was made with */
++vec3 hd_move(int prow)
++{
++    if ((v_h >> 31) == 0u)
++        return vec3(0.0);       /* the very colours it was made with */
++    vec2 t = v_t - 0.5, f = fract(t);
++    ivec2 b = ivec2(floor(t));
++    vec4 x = hd_weights(f.x), y = hd_weights(f.y), m = vec4(0.0);
++    for (int j = 0; j < 4; j++)
++        for (int i = 0; i < 4; i++) {
++            uint c = texelFetch(ti0, v_o + clamp(b + ivec2(i, j) - 1, ivec2(0), ivec2(7)), 0).r;
++            if (c != 0u)
++                m += vec4(colour(c, v_e.y, prow) - hd_base(v_h, c, u.i[2].w), 1.0) * (x[i] * y[j]);
++        }
++    return m.a > 0.0 ? m.rgb / m.a : vec3(0.0);
++}
+ 
+ 
+ void main()
+ {
+     vec2 hh = nshvc_half(v_p);    /* before anything discards */
+     int s = 8 * u.i[2].x, prow = row_palette(v_p);
++    vec2 hd_span = fwidth(v_d);
++    if (v_h != 0u) {
++        vec4 a = hd_art(v_h, v_d, hd_span);
++        int mk = cover_mask(a.a);
++        if (mk == 0)
++            discard;
++        gl_SampleMask[0] = mk;
++        o = nshvc_maths(clamp(a.rgb + hd_move(prow), 0.0, 1.0), u.f[3].x, v_p, hh);
++        return;
++    }
+     ivec2 k;
+     vec2 w;
+     vec4 acc = vec4(0.0);
+diff --git a/src/engine/shaders/tiles.vert b/src/engine/shaders/tiles.vert
+index a7ce219..4407c7e 100644
+--- a/src/engine/shaders/tiles.vert
++++ b/src/engine/shaders/tiles.vert
+@@ -21,6 +21,8 @@
+ layout(location = 0) out vec2 v_t;
+ layout(location = 1) flat out uvec2 v_e;
+ layout(location = 2) out vec2 v_p;
++layout(location = 4) flat out uint v_h;       /* its high-resolution cell, or 0 (hd.glsl); i[6].w: the frame's word where the instances' start, i[2].w its palettes' */
++layout(location = 5) out vec2 v_d;            /* the place in the cell as drawn, 0-8 */
+ layout(location = 3) flat out ivec2 v_o;      /* the tile's texels' top left in the atlas */
+ void main()
+ {
+@@ -90,6 +92,8 @@ void main()
+         suby = th / 8 - 1 - suby;
+     vec2 p = mix(q0, q1, corner(gl_VertexIndex));
+     vec2 t = (p - p0) / (p1 - p0) * 8.0;
++    v_d = t;
++    v_h = u.i[6].w > 0 ? word(u.i[6].w + gl_InstanceIndex) : u.i[6].w < 0 ? word(ty * mw + tx - u.i[6].w) : 0u;
+     if (hf)
+         t.x = 8.0 - t.x;
+     if (vf)
+diff --git a/src/engine/shaders/tiles_solid.frag b/src/engine/shaders/tiles_solid.frag
+index ae2d5eb..a597dc5 100644
+--- a/src/engine/shaders/tiles_solid.frag
++++ b/src/engine/shaders/tiles_solid.frag
+@@ -9,12 +9,38 @@ layout(location = 1) flat in uvec2 v_e;
+ layout(location = 2) in vec2 v_p;
+ layout(location = 3) flat in ivec2 v_o;
+ layout(location = 0) out vec4 o;
++layout(location = 4) flat in uint v_h;
++layout(location = 5) in vec2 v_d;
+ #include "tiles_colour.glsl"
++#include "hd.glsl"
++
++/* how far the palette's colours here are from those the art was made with */
++vec3 hd_move(int prow)
++{
++    if ((v_h >> 31) == 0u)
++        return vec3(0.0);       /* the very colours it was made with */
++    vec2 t = v_t - 0.5, f = fract(t);
++    ivec2 b = ivec2(floor(t));
++    vec4 x = hd_weights(f.x), y = hd_weights(f.y), m = vec4(0.0);
++    for (int j = 0; j < 4; j++)
++        for (int i = 0; i < 4; i++) {
++            uint c = texelFetch(ti0, v_o + clamp(b + ivec2(i, j) - 1, ivec2(0), ivec2(7)), 0).r;
++            if (c != 0u)
++                m += vec4(colour(c, v_e.y, prow) - hd_base(v_h, c, u.i[2].w), 1.0) * (x[i] * y[j]);
++        }
++    return m.a > 0.0 ? m.rgb / m.a : vec3(0.0);
++}
+ 
+ void main()
+ {
+     vec2 hh = nshvc_half(v_p);    /* before anything discards */
+     int s = 8 * u.i[2].x, prow = row_palette(v_p);
++    vec2 hd_span = fwidth(v_d);
++    if (v_h != 0u) {
++        vec4 a = hd_art(v_h, v_d, hd_span);
++        o = nshvc_maths(clamp(a.rgb + hd_move(prow), 0.0, 1.0), u.f[3].x, v_p, hh);
++        return;
++    }
+     ivec2 k;
+     vec2 w;
+     vec4 acc = vec4(0.0);
+diff --git a/src/render/vulkan/rr_vulkan.c b/src/render/vulkan/rr_vulkan.c
+index 1b9f9f2..1260c6e 100644
+--- a/src/render/vulkan/rr_vulkan.c
++++ b/src/render/vulkan/rr_vulkan.c
+@@ -1819,19 +1819,29 @@ static void record_texops(const rr_frame *f)
+                 fprintf(stderr, "rr: vulkan: a write past texture %u's edge left out\n", id);
+                 continue;
+             }
+-            if (!writes++)
++            if (o->layers) {            /* a layer of an array past its first: on its own */
++                barrier_levels(t->i, o->layers, 0, 1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++                               VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, SHADER_STAGES | VK_PIPELINE_STAGE_TRANSFER_BIT,
++                               VK_PIPELINE_STAGE_TRANSFER_BIT);
++            } else if (!writes++)
+                 barrier_levels(t->i, 0, 0, 1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
+                                VK_ACCESS_TRANSFER_WRITE_BIT, SHADER_STAGES | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+             memset(&c, 0, sizeof c);
+             c.bufferOffset = o->at;
+             c.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+             c.imageSubresource.layerCount = 1;
++            c.imageSubresource.baseArrayLayer = o->layers;
+             c.imageOffset.x = (int32_t)o->x;
+             c.imageOffset.y = (int32_t)o->y;
+             c.imageExtent.width = o->w;
+             c.imageExtent.height = o->h;
+             c.imageExtent.depth = 1;
+             vkCmdCopyBufferToImage(cmd, F->staging.b, t->i, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
++            if (o->layers) {
++                barrier_levels(t->i, o->layers, 0, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
++                               VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, SHADER_STAGES);
++                continue;
++            }
+             t->fresh[0] = 0;            /* written: a pass that keeps what it held keeps this */
+         }
+         if (writes)
